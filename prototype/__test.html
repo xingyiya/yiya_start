@@ -1,0 +1,119 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>test</title>
+<link rel="stylesheet" href="styles.css">
+</head>
+<body>
+<div id="bg"><div id="bg-mask"></div></div>
+<div id="auth-view" class="hidden">
+  <div class="auth-card">
+    <div class="auth-logo">yiya<em>_start</em></div>
+    <p class="auth-sub">t</p>
+    <div class="auth-tabs">
+      <button class="auth-tab active" data-mode="login">登录</button>
+      <button class="auth-tab" data-mode="register">注册</button>
+    </div>
+    <input id="auth-username" type="text">
+    <input id="auth-password" type="password">
+    <input id="auth-password2" type="password" class="hidden">
+    <label class="auth-remember"><input type="checkbox" id="auth-remember" checked> 记住我</label>
+    <div id="auth-error" class="auth-error hidden"></div>
+    <button id="auth-submit">登 录</button>
+    <p class="auth-hint"></p>
+  </div>
+</div>
+<div id="app-view" class="hidden">
+  <header id="app-header">
+    <div class="logo">yiya<em>_start</em></div>
+    <div id="search-box">
+      <button id="engine-btn"><span id="engine-icon" class="letter-icon small">必</span><span id="engine-name">必应</span></button>
+      <div id="engine-dropdown" class="dropdown hidden"></div>
+      <input id="search-input" type="text">
+      <button id="search-go">go</button>
+      <div id="search-dropdown" class="dropdown hidden"></div>
+    </div>
+    <div class="header-actions">
+      <button id="view-toggle" class="icon-btn"></button>
+      <button id="add-bookmark-btn" class="icon-btn">＋</button>
+      <button id="settings-btn" class="icon-btn">⚙</button>
+      <div id="user-menu-wrap">
+        <button id="user-btn">U</button>
+        <div id="user-menu" class="dropdown hidden">
+          <div class="dd-item" data-action="change-pwd">修改密码</div>
+          <div class="dd-item danger" data-action="logout">退出登录</div>
+        </div>
+      </div>
+    </div>
+  </header>
+  <main id="groups-container"></main>
+  <button id="help-btn">?</button>
+</div>
+<div id="drawer-overlay" class="hidden"></div>
+<aside id="settings-drawer" class="hidden"></aside>
+<div id="modal-root"></div>
+<div id="toast-root"></div>
+<script src="app.js"></script>
+<script>
+window.addEventListener('load', () => {
+  const R = [];
+  const eq = (name, got, want) => R.push(name + '=' + got + (String(got) === String(want) ? '(pass)' : '(want ' + want + ')'));
+  try {
+    document.querySelector('#auth-username').value = 'demo';
+    document.querySelector('#auth-password').value = 'demo123';
+    document.querySelector('#auth-submit').click();
+    eq('login', document.querySelector('#app-view').classList.contains('hidden') ? 0 : 1, 1);
+    eq('groups', document.querySelectorAll('.group-section').length, 5);
+    eq('grid-cards', document.querySelectorAll('.bm-card').length, 49);
+    // 切到列表视图：窗口 800 高，阈值 800*1.3=1040，影音 26*48=1248 → 自动网格
+    document.querySelector('#view-toggle').click();
+    eq('list-rows', document.querySelectorAll('.bm-row').length, 23);
+    eq('auto-grid-cards', document.querySelectorAll('.bm-card').length, 26);
+    eq('auto-badge', document.querySelectorAll('.badge-auto').length, 1);
+    // 隐藏一个分组
+    const hideBtn = document.querySelector('.group-section [data-act="hide"]');
+    hideBtn.click();
+    eq('hidden-badge', document.querySelectorAll('.badge-hidden').length, 1);
+    hideBtn.click();
+    // 添加网址（弹窗流程）
+    document.querySelector('#add-bookmark-btn').click();
+    document.querySelector('#bm-name').value = '测试站';
+    document.querySelector('#bm-url').value = '192.168.31.1:8888';
+    document.querySelector('[data-x="ok"]').click();
+    // 当前是列表视图：新网址应显示为列表行，自动网格分组不受影响
+    eq('after-add-rows', document.querySelectorAll('.bm-row').length, 24);
+    eq('after-add-cards', document.querySelectorAll('.bm-card').length, 26);
+    eq('intranet-badge', document.querySelectorAll('.badge-intranet').length >= 7 ? 1 : 0, 1);
+    // 切回网格视图：全部 50 条应为卡片
+    document.querySelector('#view-toggle').click();
+    eq('grid-cards-again', document.querySelectorAll('.bm-card').length, 50);
+    // 搜索下拉匹配
+    const si = document.querySelector('#search-input');
+    si.value = 'git';
+    si.dispatchEvent(new Event('input', { bubbles: true }));
+    setTimeout(() => {
+      eq('search-items', document.querySelectorAll('#search-dropdown .dd-item').length >= 3 ? 1 : 0, 1);
+      // 设置抽屉
+      document.querySelector('#settings-btn').click();
+      eq('drawer', document.querySelector('#settings-drawer').classList.contains('hidden') ? 0 : 1, 1);
+      eq('engine-rows', document.querySelectorAll('#engine-list .engine-row').length, 3);
+      // 添加自定义引擎
+      document.querySelector('#ne-name').value = '知乎';
+      document.querySelector('#ne-url').value = 'https://www.zhihu.com/search?q=%s';
+      document.querySelector('#ne-add').click();
+      eq('engine-after-add', document.querySelectorAll('#engine-list .engine-row').length, 4);
+      // 禁用预置引擎
+      const toggleBtn = document.querySelector('#engine-list .engine-row [data-a="toggle"]');
+      toggleBtn.click();
+      eq('engine-toggle-ok', document.querySelectorAll('#engine-list .engine-row').length, 4);
+      document.body.insertAdjacentHTML('beforeend', '<pre id="test-out">TEST|' + R.join('|') + '</pre>');
+    }, 400);
+  } catch (err) {
+    document.body.insertAdjacentHTML('beforeend', '<pre id="test-out">ERROR:' + err.message + '|' + R.join('|') + '</pre>');
+  }
+});
+</script>
+</body>
+</html>

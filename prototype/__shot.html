@@ -1,0 +1,78 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>shot</title>
+<link rel="stylesheet" href="styles.css">
+</head>
+<body>
+<div id="bg"><div id="bg-mask"></div></div>
+<div id="auth-view" class="hidden">
+  <div class="auth-card">
+    <div class="auth-logo">yiya<em>_start</em></div>
+    <p class="auth-sub">个人导航页 · 交互原型 v0.1</p>
+    <div class="auth-tabs">
+      <button class="auth-tab active" data-mode="login">登录</button>
+      <button class="auth-tab" data-mode="register">注册</button>
+    </div>
+    <input id="auth-username" type="text" placeholder="用户名">
+    <input id="auth-password" type="password" placeholder="密码">
+    <input id="auth-password2" type="password" placeholder="确认密码" class="hidden">
+    <label class="auth-remember"><input type="checkbox" id="auth-remember" checked> 记住我</label>
+    <div id="auth-error" class="auth-error hidden"></div>
+    <button id="auth-submit">登 录</button>
+    <p class="auth-hint">演示账号：<b>demo / demo123</b>（含示例数据）</p>
+  </div>
+</div>
+<div id="app-view" class="hidden">
+  <header id="app-header">
+    <div class="logo">yiya<em>_start</em></div>
+    <div id="search-box">
+      <button id="engine-btn"><span id="engine-icon" class="letter-icon small">必</span><span id="engine-name">必应</span>
+        <svg viewBox="0 0 24 24" width="14" height="14"><path d="M6 9l6 6 6-6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
+      </button>
+      <div id="engine-dropdown" class="dropdown hidden"></div>
+      <input id="search-input" type="text" placeholder="搜索，或输入收藏网址的名称（按 / 快速聚焦）">
+      <button id="search-go">go</button>
+      <div id="search-dropdown" class="dropdown hidden"></div>
+    </div>
+    <div class="header-actions">
+      <button id="view-toggle" class="icon-btn"></button>
+      <button id="add-bookmark-btn" class="icon-btn">＋</button>
+      <button id="settings-btn" class="icon-btn">⚙</button>
+      <div id="user-menu-wrap">
+        <button id="user-btn">U</button>
+        <div id="user-menu" class="dropdown hidden">
+          <div class="dd-item" data-action="change-pwd">修改密码</div>
+          <div class="dd-item danger" data-action="logout">退出登录</div>
+        </div>
+      </div>
+    </div>
+  </header>
+  <main id="groups-container"></main>
+  <button id="help-btn">?</button>
+</div>
+<div id="drawer-overlay" class="hidden"></div>
+<aside id="settings-drawer" class="hidden"></aside>
+<div id="modal-root"></div>
+<div id="toast-root"></div>
+<script src="app.js"></script>
+<script>
+window.addEventListener('load', () => {
+  const q = location.search;
+  if (q.includes('auth')) return; // 仅登录页
+  document.querySelector('#auth-username').value = 'demo';
+  document.querySelector('#auth-password').value = 'demo123';
+  document.querySelector('#auth-submit').click();
+  if (q.includes('list')) document.querySelector('#view-toggle').click();
+  if (q.includes('search')) {
+    const si = document.querySelector('#search-input');
+    si.value = 'git';
+    si.dispatchEvent(new Event('input', { bubbles: true }));
+  }
+  if (q.includes('settings')) setTimeout(() => document.querySelector('#settings-btn').click(), 50);
+});
+</script>
+</body>
+</html>
