@@ -31,6 +31,8 @@ node server/index.js        # 或 npm start
 | `HOST` | `0.0.0.0` | 监听地址 |
 | `DATA_DIR` | `./data` | 数据目录（SQLite、上传文件、favicon 缓存） |
 | `ALLOW_REGISTRATION` | `true` | 设为 `false` 关闭注册（仅已有账号可登录） |
+| `FAVICON_MIRROR` | 空 | 可选。favicon 第三方镜像兜底（`%s` 为域名占位符），用于少数 WAF 拦截服务器直连的站点，如 `https://favicon.cccyun.cc/%s` |
+| `FAVICON_DEBUG` | 空 | 设为 `1` 输出 favicon 抓取调试日志 |
 
 生产部署建议置于 HTTPS 反向代理之后（Cookie 为 HttpOnly + SameSite=Strict）。
 

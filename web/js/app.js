@@ -34,9 +34,9 @@ function normalizeUrl(input) {
   try { new URL(u); return u; } catch { return null; }
 }
 
-/** favicon 走后端代理（内网地址也可抓取，前提是服务器与其同网络） */
-function faviconFor(url) {
-  return '/api/favicon?url=' + encodeURIComponent(url);
+/** favicon 走后端代理（内网地址也可抓取，前提是服务器与其同网络）；ver 用于手动刷新后绕过浏览器缓存 */
+function faviconFor(url, ver) {
+  return '/api/favicon?url=' + encodeURIComponent(url) + (ver ? '&v=' + ver : '');
 }
 
 /* ---------- 图标（内联 SVG） ---------- */
@@ -287,9 +287,9 @@ function currentEngine() {
   return data.engines.find(e => e.isDefault && e.enabled) || data.engines.find(e => e.enabled) || data.engines[0];
 }
 
-function letterIconHtml(name, url, small = false) {
+function letterIconHtml(name, url, small = false, ver = '') {
   const hue = hashHue(name);
-  const fav = url ? faviconFor(url) : null;
+  const fav = url ? faviconFor(url, ver) : null;
   return `<span class="letter-icon${small ? ' small' : ''}" style="background:hsl(${hue},55%,48%)">
     <span>${esc([...name][0] || '?')}</span>
     ${fav ? `<img src="${esc(fav)}" onerror="this.remove()" alt="">` : ''}
@@ -376,7 +376,7 @@ function bookmarkEl(b, mode) {
   el.dataset.bmid = b.id;
   const desc = b.description || b.url;
   el.innerHTML = `
-    ${letterIconHtml(b.name, b.url)}
+    ${letterIconHtml(b.name, b.url, false, b.iconVer || '')}
     <span class="bm-name">${esc(b.name)}</span>
     ${mode === 'list' ? `<span class="bm-desc">${esc(desc)}</span>` : ''}
     <span class="bm-actions">
@@ -485,13 +485,31 @@ function bookmarkModal(b, presetGroupId) {
       <select id="bm-group">${groups.map(g => `<option value="${g.id}" ${(isEdit ? b.groupId : presetGroupId) === g.id ? 'selected' : ''}>${esc(g.name)}</option>`).join('')}</select>
     </div>
     <div class="form-row"><label>描述 / 备注（列表模式下展示）</label><input type="text" id="bm-desc" maxlength="60" value="${isEdit ? esc(b.description || '') : ''}"></div>
-    <p class="hint-text">图标由服务器自动抓取 favicon；抓取失败时使用首字母彩色图标。</p>
+    ${isEdit ? '<div class="form-row"><label>图标</label><span style="display:flex;align-items:center;gap:10px"><button class="btn ghost" id="bm-refresh-icon" type="button">重新抓取图标</button><span class="hint-text">抓取失败时使用首字母彩色图标</span></span></div>' : '<p class="hint-text">图标由服务器自动抓取 favicon；抓取失败时使用首字母彩色图标。</p>'}
     <div class="form-actions">
       <button class="btn ghost" data-x="cancel">取消</button>
       <button class="btn" data-x="ok">${isEdit ? '保存' : '添加'}</button>
     </div>`);
   $('#bm-name').focus();
   $('[data-x="cancel"]').onclick = close;
+  // 编辑模式：手动重新抓取图标（强制刷新服务端缓存，并用 iconVer 绕过浏览器缓存）
+  $('#bm-refresh-icon')?.addEventListener('click', async () => {
+    const target = normalizeUrl($('#bm-url').value) || b.url;
+    const btn = $('#bm-refresh-icon');
+    btn.disabled = true;
+    btn.textContent = '抓取中…';
+    try {
+      await api('/api/favicon?url=' + encodeURIComponent(target) + '&refresh=1');
+      b.iconVer = Date.now();
+      b.updatedAt = Date.now();
+      saveData(); renderGroups(); toast('图标已刷新');
+    } catch {
+      toast('仍未抓取到图标，将使用字母图标');
+    } finally {
+      btn.disabled = false;
+      btn.textContent = '重新抓取图标';
+    }
+  });
   const ok = () => {
     const name = $('#bm-name').value.trim();
     const url = normalizeUrl($('#bm-url').value);
@@ -566,7 +584,7 @@ function renderSearchDropdown() {
     .slice(0, 6);
   let html = matched.map((b, i) => `
     <div class="dd-item" data-type="bm" data-i="${i}">
-      ${letterIconHtml(b.name, b.url, true)}<span>${esc(b.name)}</span><span class="bm-url">${esc(b.url)}</span>
+      ${letterIconHtml(b.name, b.url, true, b.iconVer || '')}<span>${esc(b.name)}</span><span class="bm-url">${esc(b.url)}</span>
     </div>`).join('');
   html += `<div class="dd-item" data-type="engine"><span>使用 <b>${esc(currentEngine().name)}</b> 搜索“${esc(q)}”</span><span class="dd-tag">回车</span></div>`;
   dd.innerHTML = html;
