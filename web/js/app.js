@@ -1,0 +1,1083 @@
+/* =====================================================
+   yiya_start 前端主逻辑
+   轻量后端 + Cookie 会话 + 全量文档同步（乐观并发控制）
+   ===================================================== */
+import { api } from './api.js';
+'use strict';
+
+/* ================= 工具 ================= */
+const $ = (s, el = document) => el.querySelector(s);
+const $$ = (s, el = document) => [...el.querySelectorAll(s)];
+const uid = p => p + '_' + Math.random().toString(36).slice(2, 10) + Date.now().toString(36);
+const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const debounce = (fn, ms) => { let t; return (...a) => { clearTimeout(t); t = setTimeout(() => fn(...a), ms); }; };
+
+function hashHue(str) { let h = 0; for (const c of String(str)) h = (h * 31 + c.charCodeAt(0)) % 360; return h; }
+
+function isInternalUrl(url) {
+  try {
+    const h = new URL(url).hostname;
+    if (h === 'localhost' || h.endsWith('.local') || h.endsWith('.internal') || !h.includes('.')) return true;
+    const m = h.match(/^(\d+)\.(\d+)\.(\d+)\.(\d+)$/);
+    if (!m) return false;
+    const [a, b] = [+m[1], +m[2]];
+    return a === 10 || a === 127 || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168) || (a === 169 && b === 254);
+  } catch { return false; }
+}
+
+function normalizeUrl(input) {
+  let u = input.trim();
+  if (!u) return null;
+  if (!/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(u)) {
+    u = (isInternalUrl('http://' + u) ? 'http://' : 'https://') + u;
+  }
+  try { new URL(u); return u; } catch { return null; }
+}
+
+/** favicon 走后端代理（内网地址也可抓取，前提是服务器与其同网络） */
+function faviconFor(url) {
+  return '/api/favicon?url=' + encodeURIComponent(url);
+}
+
+/* ---------- 图标（内联 SVG） ---------- */
+const I = {
+  eye: '<svg viewBox="0 0 24 24" width="15" height="15"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7-10-7-10-7z" fill="none" stroke="currentColor" stroke-width="1.8"/><circle cx="12" cy="12" r="3" fill="none" stroke="currentColor" stroke-width="1.8"/></svg>',
+  eyeOff: '<svg viewBox="0 0 24 24" width="15" height="15"><path d="M2 12s3.5-7 10-7c2 0 3.7.6 5.2 1.5M22 12s-3.5 7-10 7c-2 0-3.7-.6-5.2-1.5M3 3l18 18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>',
+  chevron: '<svg viewBox="0 0 24 24" width="15" height="15"><path d="M6 9l6 6 6-6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>',
+  plus: '<svg viewBox="0 0 24 24" width="14" height="14"><path d="M12 5v14M5 12h14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>',
+  edit: '<svg viewBox="0 0 24 24" width="13" height="13"><path d="M12 20h9M16.5 3.5a2.1 2.1 0 013 3L7 19l-4 1 1-4L16.5 3.5z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>',
+  trash: '<svg viewBox="0 0 24 24" width="13" height="13"><path d="M3 6h18M8 6V4a1 1 0 011-1h6a1 1 0 011 1v2m3 0v14a2 2 0 01-2 2H7a2 2 0 01-2-2V6" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>',
+  more: '<svg viewBox="0 0 24 24" width="15" height="15"><circle cx="12" cy="5" r="1.6" fill="currentColor"/><circle cx="12" cy="12" r="1.6" fill="currentColor"/><circle cx="12" cy="19" r="1.6" fill="currentColor"/></svg>',
+  grip: '<svg viewBox="0 0 24 24" width="14" height="14"><circle cx="9" cy="6" r="1.4" fill="currentColor"/><circle cx="15" cy="6" r="1.4" fill="currentColor"/><circle cx="9" cy="12" r="1.4" fill="currentColor"/><circle cx="15" cy="12" r="1.4" fill="currentColor"/><circle cx="9" cy="18" r="1.4" fill="currentColor"/><circle cx="15" cy="18" r="1.4" fill="currentColor"/></svg>',
+  grid: '<svg viewBox="0 0 24 24" width="18" height="18"><rect x="3" y="3" width="7" height="7" rx="1.5" fill="none" stroke="currentColor" stroke-width="1.8"/><rect x="14" y="3" width="7" height="7" rx="1.5" fill="none" stroke="currentColor" stroke-width="1.8"/><rect x="3" y="14" width="7" height="7" rx="1.5" fill="none" stroke="currentColor" stroke-width="1.8"/><rect x="14" y="14" width="7" height="7" rx="1.5" fill="none" stroke="currentColor" stroke-width="1.8"/></svg>',
+  list: '<svg viewBox="0 0 24 24" width="18" height="18"><path d="M9 6h12M9 12h12M9 18h12" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/><circle cx="4.5" cy="6" r="1.4" fill="currentColor"/><circle cx="4.5" cy="12" r="1.4" fill="currentColor"/><circle cx="4.5" cy="18" r="1.4" fill="currentColor"/></svg>',
+};
+
+/* ================= 常量 ================= */
+const ENGINE_ALIASES = { bing: 'e_bing', bd: 'e_baidu', baidu: 'e_baidu', g: 'e_google', gg: 'e_google', google: 'e_google' };
+
+const GRADIENT_PRESETS = [
+  'linear-gradient(160deg,#0f2027,#203a43 45%,#2c5364)',
+  'linear-gradient(135deg,#232526,#414345)',
+  'linear-gradient(135deg,#355c7d,#6c5b7b,#c06c84)',
+  'linear-gradient(135deg,#134e5e,#71b280)',
+  'linear-gradient(135deg,#41295a,#2f0743)',
+  'linear-gradient(135deg,#e96443,#904e95)',
+];
+
+function defaultSettings() {
+  return {
+    theme: 'dark',
+    background: { type: 'default', value: '', color: '#2c5364', gradient: 0, maskOpacity: 0.3, blur: 0 },
+    viewMode: 'grid',
+    listAutoSwitch: { mode: 'auto', viewportRatio: 1.3, fixedCount: 20 },
+    openInNewTab: true,
+    showRecentGroup: false,
+    cardSize: 'medium',
+  };
+}
+
+/** 宽容合并，保证旧版本/导入数据字段完整 */
+function normalizeDoc(doc) {
+  doc.settings = { ...defaultSettings(), ...(doc.settings || {}) };
+  doc.settings.background = { ...defaultSettings().background, ...(doc.settings.background || {}) };
+  doc.settings.listAutoSwitch = { ...defaultSettings().listAutoSwitch, ...(doc.settings.listAutoSwitch || {}) };
+  if (!doc.groups.some(g => g.id === 'g_default')) {
+    doc.groups.unshift({ id: 'g_default', name: '默认分组', order: -1, hidden: false, collapsed: false, isPrivate: false });
+  }
+  return doc;
+}
+
+/* ================= 全局状态与同步 ================= */
+let currentUser = null;   // { id, username, role }
+let data = null;          // 数据文档
+let baseUpdatedAt = 0;    // 已与服务端一致的 updatedAt
+let dirty = false;        // 有未同步的本地修改
+let syncing = false;
+
+/** 本地数据变更后调用：防抖同步到服务端 */
+function saveData() {
+  data.updatedAt = Date.now();
+  dirty = true;
+  scheduleSync();
+}
+const scheduleSync = debounce(() => syncNow(), 600);
+
+async function syncNow() {
+  if (syncing || !dirty) return;
+  syncing = true;
+  try {
+    const r = await api('/api/data', { method: 'PUT', body: { doc: data, baseUpdatedAt } });
+    baseUpdatedAt = r.updatedAt;
+    dirty = false;
+  } catch (e) {
+    if (e.status === 409 && e.data?.doc) {
+      // 冲突：服务端数据更新（其他设备改过），以服务端为准
+      data = normalizeDoc(e.data.doc);
+      baseUpdatedAt = e.data.updatedAt;
+      dirty = false;
+      renderAll();
+      toast('数据已在其他设备修改，已同步最新内容');
+    } else if (e.status === 401) {
+      location.reload();
+      return;
+    } else {
+      toast('同步失败：' + e.message + '，稍后自动重试');
+      setTimeout(() => { if (dirty) syncNow(); }, 5000);
+    }
+  } finally {
+    syncing = false;
+  }
+}
+
+/** 窗口重新聚焦时拉取最新数据（多端同步） */
+async function pullLatest() {
+  if (!currentUser) return;
+  if (dirty) { syncNow(); return; }
+  try {
+    const r = await api('/api/data');
+    if (r.updatedAt > baseUpdatedAt) {
+      data = normalizeDoc(r.doc);
+      baseUpdatedAt = r.updatedAt;
+      renderAll();
+    }
+  } catch (e) {
+    if (e.status === 401) location.reload();
+  }
+}
+
+/* ================= Toast ================= */
+function toast(msg, opts = {}) {
+  const el = document.createElement('div');
+  el.className = 'toast';
+  el.innerHTML = `<span>${esc(msg)}</span>`;
+  if (opts.actionText) {
+    const btn = document.createElement('button');
+    btn.textContent = opts.actionText;
+    btn.onclick = () => { opts.onAction?.(); dismiss(); };
+    el.appendChild(btn);
+  }
+  $('#toast-root').appendChild(el);
+  let gone = false;
+  const dismiss = () => { if (!gone) { gone = true; el.remove(); } };
+  setTimeout(dismiss, opts.duration || 4200);
+}
+
+/* ================= 弹窗 ================= */
+function openModal(html) {
+  const overlay = document.createElement('div');
+  overlay.className = 'modal-overlay';
+  overlay.innerHTML = `<div class="modal">${html}</div>`;
+  const close = () => overlay.remove();
+  overlay.addEventListener('mousedown', e => { if (e.target === overlay) close(); });
+  $('#modal-root').appendChild(overlay);
+  return { overlay, close };
+}
+
+function confirmModal(title, bodyHtml, okText, onOk, danger = true) {
+  const { close } = openModal(`
+    <h3>${esc(title)}</h3>
+    <div style="font-size:13.5px;line-height:1.8">${bodyHtml}</div>
+    <div class="form-actions">
+      <button class="btn ghost" data-x="cancel">取消</button>
+      <button class="btn ${danger ? 'danger' : ''}" data-x="ok">${esc(okText)}</button>
+    </div>`);
+  $('[data-x="cancel"]').onclick = close;
+  $('[data-x="ok"]').onclick = () => { onOk(); close(); };
+}
+
+/* ================= 认证 ================= */
+let authMode = 'login';
+
+function initAuth() {
+  $$('.auth-tab').forEach(t => t.onclick = () => {
+    authMode = t.dataset.mode;
+    $$('.auth-tab').forEach(x => x.classList.toggle('active', x === t));
+    $('#auth-password2').classList.toggle('hidden', authMode === 'login');
+    $('#remember-row').classList.toggle('hidden', authMode === 'register');
+    $('#auth-submit').textContent = authMode === 'login' ? '登 录' : '注 册';
+    authError('');
+  });
+  $('#auth-submit').onclick = submitAuth;
+  ['#auth-username', '#auth-password', '#auth-password2'].forEach(s =>
+    $(s).addEventListener('keydown', e => { if (e.key === 'Enter') submitAuth(); }));
+}
+
+function authError(msg) {
+  const el = $('#auth-error');
+  el.textContent = msg;
+  el.classList.toggle('hidden', !msg);
+}
+
+async function submitAuth() {
+  const username = $('#auth-username').value.trim();
+  const password = $('#auth-password').value;
+  authError('');
+  try {
+    if (authMode === 'register') {
+      if (password !== $('#auth-password2').value) return authError('两次输入的密码不一致');
+      const r = await api('/api/auth/register', { method: 'POST', body: { username, password } });
+      enterApp(r.user);
+      toast('注册成功，欢迎使用 yiya_start');
+    } else {
+      const r = await api('/api/auth/login', { method: 'POST', body: { username, password, remember: $('#auth-remember').checked } });
+      enterApp(r.user);
+    }
+  } catch (e) {
+    authError(e.message);
+  }
+}
+
+async function enterApp(user) {
+  currentUser = user;
+  const r = await api('/api/data');
+  data = normalizeDoc(r.doc);
+  baseUpdatedAt = r.updatedAt;
+  dirty = false;
+  $('#auth-view').classList.add('hidden');
+  $('#app-view').classList.remove('hidden');
+  renderAll();
+  setTimeout(() => $('#search-input').focus(), 60);
+}
+
+async function logout() {
+  try { await api('/api/auth/logout', { method: 'POST' }); } catch { /* 忽略 */ }
+  location.reload();
+}
+
+/* ================= 主题与背景 ================= */
+function applyTheme() {
+  const t = data.settings.theme;
+  const dark = t === 'dark' || (t === 'auto' && matchMedia('(prefers-color-scheme: dark)').matches);
+  document.documentElement.dataset.theme = dark ? 'dark' : 'light';
+}
+
+function applyBackground() {
+  const b = data.settings.background;
+  const bg = $('#bg');
+  if (b.type === 'image' && b.value) {
+    bg.style.background = `center/cover no-repeat url("${b.value}")`;
+  } else if (b.type === 'color') {
+    bg.style.background = b.color;
+  } else if (b.type === 'gradient') {
+    bg.style.background = GRADIENT_PRESETS[b.gradient] || GRADIENT_PRESETS[0];
+  } else {
+    bg.style.background = GRADIENT_PRESETS[0];
+  }
+  bg.classList.toggle('blur', b.blur > 0);
+  bg.style.setProperty('--bg-blur', b.blur + 'px');
+  $('#bg-mask').style.setProperty('--mask-opacity', b.maskOpacity);
+}
+
+function applyCardSize() {
+  const map = { small: { w: 168, i: 32 }, medium: { w: 210, i: 40 }, large: { w: 260, i: 48 } };
+  const c = map[data.settings.cardSize] || map.medium;
+  document.documentElement.style.setProperty('--card-w', c.w + 'px');
+  document.documentElement.style.setProperty('--icon-size', c.i + 'px');
+}
+
+/* ================= 渲染：整体 ================= */
+function renderAll() {
+  applyTheme(); applyBackground(); applyCardSize();
+  renderHeader();
+  renderGroups();
+}
+
+function currentEngine() {
+  return data.engines.find(e => e.isDefault && e.enabled) || data.engines.find(e => e.enabled) || data.engines[0];
+}
+
+function letterIconHtml(name, url, small = false) {
+  const hue = hashHue(name);
+  const fav = url ? faviconFor(url) : null;
+  return `<span class="letter-icon${small ? ' small' : ''}" style="background:hsl(${hue},55%,48%)">
+    <span>${esc([...name][0] || '?')}</span>
+    ${fav ? `<img src="${esc(fav)}" onerror="this.remove()" alt="">` : ''}
+    ${url && isInternalUrl(url) ? '<span class="badge-intranet">内网</span>' : ''}
+  </span>`;
+}
+
+function renderHeader() {
+  const e = currentEngine();
+  $('#engine-icon').outerHTML = letterIconHtml(e.name, null, true).replace('class="letter-icon small"', 'id="engine-icon" class="letter-icon small"');
+  $('#engine-name').textContent = e.name;
+  $('#view-toggle').innerHTML = data.settings.viewMode === 'grid' ? I.list : I.grid;
+  $('#view-toggle').title = data.settings.viewMode === 'grid' ? '切换为列表视图' : '切换为网格视图';
+  $('#user-btn').textContent = currentUser.username[0].toUpperCase();
+}
+
+/* ================= 自动切换（F6 核心规则） ================= */
+const ROW_H = 48; // 与 --row-h 设计值一致
+function isAutoGrid(groupBookmarks) {
+  const s = data.settings, c = s.listAutoSwitch;
+  if (s.viewMode !== 'list' || c.mode === 'off') return false;
+  if (c.mode === 'fixed') return groupBookmarks.length > c.fixedCount;
+  return groupBookmarks.length * ROW_H > window.innerHeight * (c.viewportRatio || 1.3);
+}
+
+/* ================= 渲染：分组与书签 ================= */
+function groupBookmarks(gid) {
+  return data.bookmarks.filter(b => b.groupId === gid).sort((a, b) => a.order - b.order);
+}
+
+function renderGroups() {
+  const box = $('#groups-container');
+  const groups = [...data.groups].sort((a, b) => a.order - b.order);
+  box.innerHTML = '';
+  groups.forEach(g => box.appendChild(groupEl(g)));
+}
+
+function groupEl(g) {
+  const bms = groupBookmarks(g.id);
+  const autoGrid = isAutoGrid(bms);
+  const mode = data.settings.viewMode === 'list' && !autoGrid ? 'list' : 'grid';
+  const section = document.createElement('section');
+  section.className = 'group-section';
+  section.dataset.groupId = g.id;
+
+  const header = document.createElement('div');
+  header.className = 'group-header';
+  header.innerHTML = `
+    <span class="drag-handle" draggable="true" title="拖拽调整分组顺序">${I.grip}</span>
+    <span class="group-name">${esc(g.name)}</span>
+    <span class="group-count">${bms.length}</span>
+    ${autoGrid ? '<span class="badge-auto">已自动切换为网格</span>' : ''}
+    ${g.hidden ? '<span class="badge-hidden">已隐藏</span>' : ''}
+    <button class="gh-btn" data-act="add" title="向该分组添加网址">${I.plus}</button>
+    <button class="gh-btn always" data-act="hide" title="${g.hidden ? '显示该分组网址' : '隐藏该分组网址'}">${g.hidden ? I.eyeOff : I.eye}</button>
+    <button class="gh-btn always" data-act="collapse" title="${g.collapsed ? '展开' : '折叠'}" style="${g.collapsed ? 'transform:rotate(-90deg)' : ''}">${I.chevron}</button>
+    <span class="group-more-wrap">
+      <button class="gh-btn" data-act="more" title="分组操作">${I.more}</button>
+    </span>`;
+  header.querySelector('[data-act="add"]').onclick = () => bookmarkModal(null, g.id);
+  header.querySelector('[data-act="hide"]').onclick = () => { g.hidden = !g.hidden; saveData(); renderGroups(); };
+  header.querySelector('[data-act="collapse"]').onclick = () => { g.collapsed = !g.collapsed; saveData(); renderGroups(); };
+  header.querySelector('[data-act="more"]').onclick = ev => { ev.stopPropagation(); openGroupMenu(ev.currentTarget.parentElement, g); };
+  section.appendChild(header);
+
+  const body = document.createElement('div');
+  if (g.hidden || g.collapsed) {
+    body.style.display = 'none';
+  } else if (bms.length === 0) {
+    body.innerHTML = '<div class="bm-body-empty">分组为空，点击上方 ＋ 添加网址</div>';
+  } else {
+    body.className = mode === 'grid' ? 'bm-grid' : 'bm-list';
+    bms.forEach(b => body.appendChild(bookmarkEl(b, mode)));
+  }
+  body.dataset.body = g.id;
+  section.appendChild(body);
+  return section;
+}
+
+function bookmarkEl(b, mode) {
+  const el = document.createElement('div');
+  el.className = mode === 'grid' ? 'bm-card' : 'bm-row';
+  el.draggable = true;
+  el.dataset.bmid = b.id;
+  const desc = b.description || b.url;
+  el.innerHTML = `
+    ${letterIconHtml(b.name, b.url)}
+    <span class="bm-name">${esc(b.name)}</span>
+    ${mode === 'list' ? `<span class="bm-desc">${esc(desc)}</span>` : ''}
+    <span class="bm-actions">
+      <button class="bm-act" data-act="edit" title="编辑">${I.edit}</button>
+      <button class="bm-act" data-act="del" title="删除">${I.trash}</button>
+    </span>`;
+  el.title = b.url;
+  el.querySelector('[data-act="edit"]').onclick = ev => { ev.stopPropagation(); bookmarkModal(b); };
+  el.querySelector('[data-act="del"]').onclick = ev => { ev.stopPropagation(); deleteBookmark(b.id); };
+  el.onclick = () => openBookmark(b);
+  return el;
+}
+
+function openBookmark(b) {
+  b.visitCount = (b.visitCount || 0) + 1;
+  b.lastVisitedAt = Date.now();
+  saveData();
+  if (data.settings.openInNewTab) window.open(b.url, '_blank'); else location.href = b.url;
+}
+
+function deleteBookmark(id) {
+  const idx = data.bookmarks.findIndex(b => b.id === id);
+  if (idx < 0) return;
+  const [removed] = data.bookmarks.splice(idx, 1);
+  saveData(); renderGroups();
+  toast(`已删除「${removed.name}」`, {
+    actionText: '撤销',
+    onAction: () => { data.bookmarks.splice(idx, 0, removed); saveData(); renderGroups(); },
+  });
+}
+
+/* ---------- 分组更多菜单 ---------- */
+function openGroupMenu(wrapEl, g) {
+  closeAllDropdowns();
+  const menu = document.createElement('div');
+  menu.className = 'dropdown';
+  menu.style.cssText = 'position:absolute;right:0;top:calc(100% + 4px);';
+  menu.innerHTML = `
+    <div class="dd-item" data-a="rename">重命名分组</div>
+    <div class="dd-item" data-a="addgroup">新建分组</div>
+    ${g.id !== 'g_default' ? '<div class="dd-item danger" data-a="del">删除分组</div>' : ''}`;
+  menu.querySelector('[data-a="rename"]').onclick = () => { groupModal(g); };
+  menu.querySelector('[data-a="addgroup"]').onclick = () => { groupModal(null); };
+  menu.querySelector('[data-a="del"]')?.addEventListener('click', () => deleteGroupFlow(g));
+  wrapEl.appendChild(menu);
+  activeDropdowns.push(menu);
+}
+
+function groupModal(g) {
+  const { close } = openModal(`
+    <h3>${g ? '重命名分组' : '新建分组'}</h3>
+    <div class="form-row"><label>分组名称</label><input type="text" id="gm-name" maxlength="20" value="${g ? esc(g.name) : ''}" placeholder="如：工作、娱乐、内网系统"></div>
+    <div class="form-actions">
+      <button class="btn ghost" data-x="cancel">取消</button>
+      <button class="btn" data-x="ok">${g ? '保存' : '创建'}</button>
+    </div>`);
+  const input = $('#gm-name'); input.focus();
+  $('[data-x="cancel"]').onclick = close;
+  const ok = () => {
+    const name = input.value.trim();
+    if (!name) return input.focus();
+    if (g) { g.name = name; }
+    else { data.groups.push({ id: uid('g'), name, order: Math.max(0, ...data.groups.map(x => x.order)) + 1, hidden: false, collapsed: false, isPrivate: false }); }
+    saveData(); renderGroups(); close();
+    toast(g ? '分组已重命名' : `已创建分组「${name}」`);
+  };
+  $('[data-x="ok"]').onclick = ok;
+  input.addEventListener('keydown', e => { if (e.key === 'Enter') ok(); });
+}
+
+function deleteGroupFlow(g) {
+  const count = groupBookmarks(g.id).length;
+  if (count === 0) {
+    data.groups = data.groups.filter(x => x.id !== g.id);
+    saveData(); renderGroups(); toast(`已删除分组「${g.name}」`);
+    return;
+  }
+  const { close } = openModal(`
+    <h3>删除分组「${esc(g.name)}」</h3>
+    <p style="font-size:13px;color:var(--text-dim);margin-bottom:14px">该分组下有 ${count} 个网址，请选择处理方式：</p>
+    <label class="radio-line"><input type="radio" name="dg" value="move" checked> 网址移入「默认分组」</label>
+    <label class="radio-line"><input type="radio" name="dg" value="cascade"> 同时删除组内全部网址</label>
+    <div class="form-actions">
+      <button class="btn ghost" data-x="cancel">取消</button>
+      <button class="btn danger" data-x="ok">删除分组</button>
+    </div>`);
+  $('[data-x="cancel"]').onclick = close;
+  $('[data-x="ok"]').onclick = () => {
+    const mode = $('input[name="dg"]:checked').value;
+    if (mode === 'move') data.bookmarks.forEach(b => { if (b.groupId === g.id) b.groupId = 'g_default'; });
+    else data.bookmarks = data.bookmarks.filter(b => b.groupId !== g.id);
+    data.groups = data.groups.filter(x => x.id !== g.id);
+    saveData(); renderGroups(); close(); toast(`已删除分组「${g.name}」`);
+  };
+}
+
+/* ---------- 添加 / 编辑网址弹窗 ---------- */
+function bookmarkModal(b, presetGroupId) {
+  const isEdit = !!b;
+  const groups = [...data.groups].sort((a, c) => a.order - c.order);
+  const { close } = openModal(`
+    <h3>${isEdit ? '编辑网址' : '添加网址'}</h3>
+    <div class="form-row"><label>名称 *</label><input type="text" id="bm-name" maxlength="30" value="${isEdit ? esc(b.name) : ''}" placeholder="如：GitHub"></div>
+    <div class="form-row"><label>URL *（支持内网地址，未填协议自动补全）</label><input type="text" id="bm-url" value="${isEdit ? esc(b.url) : ''}" placeholder="如：https://github.com 或 192.168.1.1:8080"></div>
+    <div class="form-row"><label>所属分组</label>
+      <select id="bm-group">${groups.map(g => `<option value="${g.id}" ${(isEdit ? b.groupId : presetGroupId) === g.id ? 'selected' : ''}>${esc(g.name)}</option>`).join('')}</select>
+    </div>
+    <div class="form-row"><label>描述 / 备注（列表模式下展示）</label><input type="text" id="bm-desc" maxlength="60" value="${isEdit ? esc(b.description || '') : ''}"></div>
+    <p class="hint-text">图标由服务器自动抓取 favicon；抓取失败时使用首字母彩色图标。</p>
+    <div class="form-actions">
+      <button class="btn ghost" data-x="cancel">取消</button>
+      <button class="btn" data-x="ok">${isEdit ? '保存' : '添加'}</button>
+    </div>`);
+  $('#bm-name').focus();
+  $('[data-x="cancel"]').onclick = close;
+  const ok = () => {
+    const name = $('#bm-name').value.trim();
+    const url = normalizeUrl($('#bm-url').value);
+    const groupId = $('#bm-group').value;
+    const description = $('#bm-desc').value.trim();
+    if (!name) { $('#bm-name').focus(); return; }
+    if (!url) { toast('URL 格式不正确'); $('#bm-url').focus(); return; }
+    if (!isEdit && data.bookmarks.some(x => x.url === url)) {
+      confirmModal('网址已存在', `「${esc(url)}」已在收藏中，确定要重复添加吗？`, '仍然添加', () => doAdd(), false);
+      return;
+    }
+    doAdd();
+    function doAdd() {
+      if (isEdit) Object.assign(b, { name, url, groupId, description, updatedAt: Date.now() });
+      else data.bookmarks.push({ id: uid('b'), groupId, name, url, icon: '', description, order: Math.max(0, ...data.bookmarks.filter(x => x.groupId === groupId).map(x => x.order)) + 1, visitCount: 0, createdAt: Date.now(), updatedAt: Date.now() });
+      saveData(); renderGroups(); close();
+      toast(isEdit ? '已保存修改' : `已添加「${name}」`);
+    }
+  };
+  $('[data-x="ok"]').onclick = ok;
+  $('#bm-url').addEventListener('keydown', e => { if (e.key === 'Enter') ok(); });
+}
+
+/* ================= 搜索 ================= */
+let searchSel = -1;
+
+function initSearch() {
+  const input = $('#search-input');
+  input.addEventListener('input', debounce(renderSearchDropdown, 120));
+  input.addEventListener('keydown', e => {
+    const items = $$('#search-dropdown .dd-item');
+    if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+      if (!items.length) return;
+      e.preventDefault();
+      searchSel = e.key === 'ArrowDown' ? (searchSel + 1) % items.length : (searchSel - 1 + items.length) % items.length;
+      items.forEach((it, i) => it.classList.toggle('dd-highlight', i === searchSel));
+      items[searchSel].scrollIntoView({ block: 'nearest' });
+    } else if (e.key === 'Enter') {
+      if (searchSel >= 0 && items[searchSel]) items[searchSel].click();
+      else doSearch(input.value);
+    } else if (e.key === 'Escape') {
+      closeAllDropdowns();
+    }
+  });
+  input.addEventListener('focus', () => { if (input.value.trim()) renderSearchDropdown(); });
+  $('#search-go').onclick = () => doSearch(input.value);
+  $('#engine-btn').onclick = ev => { ev.stopPropagation(); toggleEngineDropdown(); };
+}
+
+function doSearch(raw) {
+  const q = raw.trim();
+  if (!q) return;
+  let engine = currentEngine(), keyword = q;
+  const m = q.match(/^(\w+)\s+(.+)$/);
+  if (m && ENGINE_ALIASES[m[1].toLowerCase()]) {
+    const e2 = data.engines.find(e => e.id === ENGINE_ALIASES[m[1].toLowerCase()] && e.enabled);
+    if (e2) { engine = e2; keyword = m[2]; }
+  }
+  const url = engine.urlTemplate.replace('%s', encodeURIComponent(keyword));
+  closeAllDropdowns();
+  if (data.settings.openInNewTab) window.open(url, '_blank'); else location.href = url;
+}
+
+function renderSearchDropdown() {
+  const q = $('#search-input').value.trim();
+  const dd = $('#search-dropdown');
+  searchSel = -1;
+  if (!q) { dd.classList.add('hidden'); return; }
+  const ql = q.toLowerCase();
+  const matched = data.bookmarks
+    .filter(b => b.name.toLowerCase().includes(ql) || b.url.toLowerCase().includes(ql) || (b.description || '').toLowerCase().includes(ql))
+    .slice(0, 6);
+  let html = matched.map((b, i) => `
+    <div class="dd-item" data-type="bm" data-i="${i}">
+      ${letterIconHtml(b.name, b.url, true)}<span>${esc(b.name)}</span><span class="bm-url">${esc(b.url)}</span>
+    </div>`).join('');
+  html += `<div class="dd-item" data-type="engine"><span>使用 <b>${esc(currentEngine().name)}</b> 搜索“${esc(q)}”</span><span class="dd-tag">回车</span></div>`;
+  dd.innerHTML = html;
+  dd.classList.remove('hidden');
+  $$('.dd-item', dd).forEach(item => item.onclick = () => {
+    if (item.dataset.type === 'bm') openBookmark(matched[+item.dataset.i]);
+    else doSearch(q);
+  });
+}
+
+function toggleEngineDropdown() {
+  const dd = $('#engine-dropdown');
+  const wasHidden = dd.classList.contains('hidden');
+  closeAllDropdowns();
+  if (!wasHidden) return;
+  const cur = currentEngine();
+  dd.innerHTML = data.engines
+    .filter(e => e.enabled)
+    .sort((a, b) => a.order - b.order)
+    .map(e => `<div class="dd-item" data-id="${e.id}">${letterIconHtml(e.name, null, true)}<span>${esc(e.name)}</span>${e.id === cur.id ? '<span class="dd-check">✓</span>' : ''}</div>`)
+    .join('') + `<div class="dd-item" data-manage="1"><span style="color:var(--text-dim)">管理搜索引擎…</span></div>`;
+  $$('.dd-item', dd).forEach(it => it.onclick = () => {
+    if (it.dataset.manage) { closeAllDropdowns(); openSettings('engines'); return; }
+    const e = data.engines.find(x => x.id === it.dataset.id);
+    data.engines.forEach(x => x.isDefault = x === e);
+    saveData(); renderHeader(); closeAllDropdowns();
+  });
+  dd.classList.remove('hidden');
+}
+
+/* ================= 下拉统一关闭 ================= */
+const activeDropdowns = [];
+function closeAllDropdowns() {
+  ['#engine-dropdown', '#search-dropdown', '#user-menu'].forEach(s => $(s).classList.add('hidden'));
+  activeDropdowns.splice(0).forEach(el => el.remove());
+}
+document.addEventListener('click', e => {
+  if (!e.target.closest('#search-box') && !e.target.closest('#user-menu-wrap') && !e.target.closest('.group-more-wrap')) closeAllDropdowns();
+});
+
+/* ================= 拖拽排序（F4） ================= */
+let dragCtx = null;
+
+function initDnd() {
+  const box = $('#groups-container');
+
+  box.addEventListener('dragstart', e => {
+    const bmEl = e.target.closest('[data-bmid]');
+    const handle = e.target.closest('.drag-handle');
+    if (bmEl) {
+      dragCtx = { type: 'bookmark', id: bmEl.dataset.bmid };
+      bmEl.classList.add('dragging');
+      e.dataTransfer.effectAllowed = 'move';
+      e.dataTransfer.setData('text/plain', '');
+    } else if (handle) {
+      const section = handle.closest('.group-section');
+      dragCtx = { type: 'group', id: section.dataset.groupId };
+      section.classList.add('dragging');
+      e.dataTransfer.effectAllowed = 'move';
+      e.dataTransfer.setData('text/plain', '');
+    }
+  });
+
+  box.addEventListener('dragend', () => {
+    dragCtx = null;
+    $$('.dragging, .drag-over-before, .drag-over-after', box).forEach(el => el.classList.remove('dragging', 'drag-over-before', 'drag-over-after'));
+  });
+
+  box.addEventListener('dragover', e => {
+    if (!dragCtx) return;
+    e.preventDefault();
+    $$('.drag-over-before, .drag-over-after', box).forEach(el => el.classList.remove('drag-over-before', 'drag-over-after'));
+    if (dragCtx.type === 'bookmark') {
+      const over = e.target.closest('[data-bmid]');
+      if (over && over.dataset.bmid !== dragCtx.id) {
+        const r = over.getBoundingClientRect();
+        const grid = over.classList.contains('bm-card');
+        const before = grid ? (e.clientX - r.left) < r.width / 2 : (e.clientY - r.top) < r.height / 2;
+        over.classList.add(before ? 'drag-over-before' : 'drag-over-after');
+        over.dataset.dropPos = before ? 'before' : 'after';
+      }
+    } else if (dragCtx.type === 'group') {
+      const section = e.target.closest('.group-section');
+      if (section && section.dataset.groupId !== dragCtx.id) {
+        const r = section.getBoundingClientRect();
+        const before = (e.clientY - r.top) < r.height / 2;
+        section.classList.add(before ? 'drag-over-before' : 'drag-over-after');
+        section.dataset.dropPos = before ? 'before' : 'after';
+      }
+    }
+  });
+
+  box.addEventListener('drop', e => {
+    if (!dragCtx) return;
+    e.preventDefault();
+    if (dragCtx.type === 'bookmark') {
+      const bm = data.bookmarks.find(b => b.id === dragCtx.id);
+      const over = e.target.closest('[data-bmid]');
+      const body = e.target.closest('[data-body]');
+      if (!bm) return;
+      if (over && over.dataset.bmid !== bm.id) {
+        const target = data.bookmarks.find(b => b.id === over.dataset.bmid);
+        bm.groupId = target.groupId;
+        reorderAfterMove(bm, target, over.dataset.dropPos === 'after');
+      } else if (body) {
+        bm.groupId = body.dataset.body;
+        reorderAfterMove(bm, null, true);
+      }
+      bm.updatedAt = Date.now();
+    } else if (dragCtx.type === 'group') {
+      const section = e.target.closest('.group-section');
+      if (!section || section.dataset.groupId === dragCtx.id) return;
+      const list = [...data.groups].sort((a, b) => a.order - b.order);
+      const moved = list.find(g => g.id === dragCtx.id);
+      const target = list.find(g => g.id === section.dataset.groupId);
+      list.splice(list.indexOf(moved), 1);
+      list.splice(list.indexOf(target) + (section.dataset.dropPos === 'after' ? 1 : 0), 0, moved);
+      list.forEach((g, i) => g.order = i);
+    }
+    saveData(); renderGroups();
+  });
+}
+
+function reorderAfterMove(bm, target, after) {
+  const siblings = groupBookmarks(bm.groupId).filter(x => x.id !== bm.id);
+  let idx = target ? siblings.indexOf(target) + (after ? 1 : 0) : siblings.length;
+  siblings.splice(idx, 0, bm);
+  siblings.forEach((x, i) => x.order = i);
+}
+
+/* ================= 设置抽屉 ================= */
+function openSettings(anchor) {
+  renderDrawer();
+  $('#drawer-overlay').classList.remove('hidden');
+  $('#settings-drawer').classList.remove('hidden');
+  if (anchor === 'engines') setTimeout(() => $('#sec-engines')?.scrollIntoView({ behavior: 'smooth' }), 60);
+}
+function closeSettings() {
+  $('#drawer-overlay').classList.add('hidden');
+  $('#settings-drawer').classList.add('hidden');
+}
+
+function renderDrawer() {
+  const s = data.settings;
+  const drawer = $('#settings-drawer');
+  drawer.innerHTML = `
+    <div class="drawer-head"><h2>设置</h2><button class="gh-btn always" id="drawer-close">✕</button></div>
+    <div class="drawer-body">
+
+      <section>
+        <h3>外观</h3>
+        <div class="set-row"><span>主题</span>
+          <div class="seg" data-set="theme">
+            <button data-v="light" class="${s.theme === 'light' ? 'active' : ''}">浅色</button>
+            <button data-v="dark" class="${s.theme === 'dark' ? 'active' : ''}">深色</button>
+            <button data-v="auto" class="${s.theme === 'auto' ? 'active' : ''}">跟随系统</button>
+          </div>
+        </div>
+        <div class="set-row"><span>卡片大小</span>
+          <div class="seg" data-set="cardSize">
+            <button data-v="small" class="${s.cardSize === 'small' ? 'active' : ''}">小</button>
+            <button data-v="medium" class="${s.cardSize === 'medium' ? 'active' : ''}">中</button>
+            <button data-v="large" class="${s.cardSize === 'large' ? 'active' : ''}">大</button>
+          </div>
+        </div>
+      </section>
+
+      <section>
+        <h3>背景</h3>
+        <div class="set-row"><span>类型</span>
+          <div class="seg" data-set="bgtype">
+            <button data-v="default" class="${s.background.type === 'default' ? 'active' : ''}">默认</button>
+            <button data-v="gradient" class="${s.background.type === 'gradient' ? 'active' : ''}">渐变</button>
+            <button data-v="color" class="${s.background.type === 'color' ? 'active' : ''}">纯色</button>
+            <button data-v="image" class="${s.background.type === 'image' ? 'active' : ''}">图片</button>
+          </div>
+        </div>
+        <div id="bg-config"></div>
+        <div class="set-row"><span>遮罩透明度</span><input type="range" id="set-mask" min="0" max="0.8" step="0.05" value="${s.background.maskOpacity}"><span id="mask-val">${Math.round(s.background.maskOpacity * 100)}%</span></div>
+        <div class="set-row"><span>背景模糊</span><input type="range" id="set-blur" min="0" max="20" step="1" value="${s.background.blur}"><span id="blur-val">${s.background.blur}px</span></div>
+        <input type="file" id="bg-file" accept="image/png,image/jpeg,image/webp,image/gif" class="hidden">
+      </section>
+
+      <section>
+        <h3>布局</h3>
+        <div class="set-row"><span>默认视图</span>
+          <div class="seg" data-set="viewMode">
+            <button data-v="grid" class="${s.viewMode === 'grid' ? 'active' : ''}">网格</button>
+            <button data-v="list" class="${s.viewMode === 'list' ? 'active' : ''}">列表</button>
+          </div>
+        </div>
+        <div class="set-row"><span>列表自动切网格</span>
+          <div class="seg" data-set="autoMode">
+            <button data-v="auto" class="${s.listAutoSwitch.mode === 'auto' ? 'active' : ''}">智能</button>
+            <button data-v="fixed" class="${s.listAutoSwitch.mode === 'fixed' ? 'active' : ''}">固定条数</button>
+            <button data-v="off" class="${s.listAutoSwitch.mode === 'off' ? 'active' : ''}">关闭</button>
+          </div>
+        </div>
+        <div class="set-row" id="row-ratio" ${s.listAutoSwitch.mode !== 'auto' ? 'style="display:none"' : ''}>
+          <span>超出一屏比例</span><input type="range" id="set-ratio" min="1" max="2" step="0.1" value="${s.listAutoSwitch.viewportRatio}"><span id="ratio-val">${Math.round(s.listAutoSwitch.viewportRatio * 100 - 100)}%</span>
+        </div>
+        <div class="set-row" id="row-fixed" ${s.listAutoSwitch.mode !== 'fixed' ? 'style="display:none"' : ''}>
+          <span>条数阈值</span><input type="number" id="set-fixed" min="5" max="100" value="${s.listAutoSwitch.fixedCount}" style="width:90px">
+        </div>
+        <div class="set-row"><span>新标签页打开链接</span><input type="checkbox" id="set-newtab" ${s.openInNewTab ? 'checked' : ''}></div>
+      </section>
+
+      <section id="sec-engines">
+        <h3>搜索引擎</h3>
+        <div id="engine-list"></div>
+        <div class="engine-add">
+          <div class="set-row"><span>名称</span><input type="text" id="ne-name" placeholder="如：知乎搜索" maxlength="12"></div>
+          <div class="set-row"><span>URL 模板</span><input type="text" id="ne-url" placeholder="如：https://www.zhihu.com/search?q=%s"></div>
+          <p class="hint-text">用 <b>%s</b> 表示搜索关键词。预置引擎（必应/百度/Google）可禁用、不可删除。</p>
+          <div style="display:flex;justify-content:flex-end"><button class="btn" id="ne-add">添加引擎</button></div>
+        </div>
+      </section>
+
+      <section>
+        <h3>数据</h3>
+        <div class="set-row"><span>备份 / 迁移</span>
+          <span style="display:flex;gap:8px">
+            <button class="btn ghost" id="btn-export">导出 JSON</button>
+            <button class="btn ghost" id="btn-import">导入 JSON</button>
+          </span>
+        </div>
+        <input type="file" id="import-file" accept="application/json" class="hidden">
+        <div class="set-row"><span>重置</span><button class="btn danger" id="btn-reset">恢复初始数据</button></div>
+      </section>
+
+      <section>
+        <h3>账号（${esc(currentUser.username)}${currentUser.role === 'admin' ? ' · 管理员' : ''}）</h3>
+        <div class="set-row"><span>安全</span><button class="btn ghost" id="btn-chpwd">修改密码</button></div>
+        <div class="set-row"><span>会话</span><button class="btn danger" id="btn-logout">退出登录</button></div>
+      </section>
+    </div>`;
+
+  $('#drawer-close').onclick = closeSettings;
+  bindDrawerEvents();
+  renderBgConfig();
+  renderEngineList();
+}
+
+function bindDrawerEvents() {
+  const s = data.settings;
+  $$('.seg').forEach(seg => seg.addEventListener('click', e => {
+    const btn = e.target.closest('button[data-v]');
+    if (!btn) return;
+    const key = seg.dataset.set, v = btn.dataset.v;
+    if (key === 'theme') { s.theme = v; applyTheme(); }
+    if (key === 'cardSize') { s.cardSize = v; applyCardSize(); }
+    if (key === 'viewMode') { s.viewMode = v; renderHeader(); }
+    if (key === 'bgtype') { s.background.type = v; applyBackground(); renderBgConfig(); }
+    if (key === 'autoMode') {
+      s.listAutoSwitch.mode = v;
+      $('#row-ratio').style.display = v === 'auto' ? '' : 'none';
+      $('#row-fixed').style.display = v === 'fixed' ? '' : 'none';
+    }
+    $$('button', seg).forEach(b => b.classList.toggle('active', b === btn));
+    saveData(); renderGroups();
+  }));
+
+  $('#set-mask').oninput = e => { s.background.maskOpacity = +e.target.value; $('#mask-val').textContent = Math.round(e.target.value * 100) + '%'; applyBackground(); saveData(); };
+  $('#set-blur').oninput = e => { s.background.blur = +e.target.value; $('#blur-val').textContent = e.target.value + 'px'; applyBackground(); saveData(); };
+  $('#set-ratio').oninput = e => { s.listAutoSwitch.viewportRatio = +e.target.value; $('#ratio-val').textContent = Math.round(e.target.value * 100 - 100) + '%'; saveData(); renderGroups(); };
+  $('#set-fixed').onchange = e => { s.listAutoSwitch.fixedCount = Math.max(5, +e.target.value || 20); saveData(); renderGroups(); };
+  $('#set-newtab').onchange = e => { s.openInNewTab = e.target.checked; saveData(); };
+
+  // 背景上传（≤8MB，存储在服务端）
+  $('#bg-file').onchange = async e => {
+    const file = e.target.files[0];
+    e.target.value = '';
+    if (!file) return;
+    if (file.size > 8 * 1024 * 1024) { toast('图片超过 8MB，请压缩后再试'); return; }
+    const reader = new FileReader();
+    reader.onload = async () => {
+      try {
+        const r = await api('/api/upload', { method: 'POST', body: { kind: 'background', filename: file.name, dataBase64: reader.result } });
+        s.background.type = 'image';
+        s.background.value = r.path;
+        saveData(); applyBackground(); renderDrawer(); toast('背景已更新');
+      } catch (err) { toast('上传失败：' + err.message); }
+    };
+    reader.readAsDataURL(file);
+  };
+
+  // 引擎管理
+  $('#ne-add').onclick = () => {
+    const name = $('#ne-name').value.trim();
+    const tpl = $('#ne-url').value.trim();
+    if (!name) { $('#ne-name').focus(); return; }
+    if (!tpl.includes('%s')) { toast('URL 模板需包含 %s 占位符'); $('#ne-url').focus(); return; }
+    data.engines.push({ id: uid('e'), name, urlTemplate: tpl, icon: '', isDefault: false, builtin: false, enabled: true, order: Math.max(0, ...data.engines.map(e => e.order)) + 1 });
+    saveData(); renderEngineList(); toast(`已添加引擎「${name}」`);
+  };
+
+  // 数据
+  $('#btn-export').onclick = exportData;
+  $('#btn-import').onclick = () => $('#import-file').click();
+  $('#import-file').onchange = importData;
+  $('#btn-reset').onclick = () => confirmModal('恢复初始数据', '将清空当前账号的全部收藏与设置，恢复到初始状态。<br>建议先「导出 JSON」备份。确定继续吗？', '恢复初始数据', async () => {
+    try {
+      const r = await api('/api/data/reset', { method: 'POST' });
+      data = normalizeDoc(r.doc);
+      baseUpdatedAt = r.updatedAt;
+      dirty = false;
+      renderAll(); closeSettings(); toast('已恢复初始数据');
+    } catch (err) { toast('重置失败：' + err.message); }
+  });
+  $('#btn-chpwd').onclick = changePwdModal;
+  $('#btn-logout').onclick = logout;
+}
+
+function renderBgConfig() {
+  const s = data.settings;
+  const box = $('#bg-config');
+  const t = s.background.type;
+  if (t === 'gradient' || t === 'default') {
+    box.innerHTML = `<div class="set-row"><span>渐变选择</span><div class="grad-swatches">${GRADIENT_PRESETS.map((g, i) => `<div class="sw ${s.background.gradient === i ? 'active' : ''}" data-i="${i}" style="background:${g}"></div>`).join('')}</div></div>`;
+    $$('.sw', box).forEach(sw => sw.onclick = () => { s.background.type = 'gradient'; s.background.gradient = +sw.dataset.i; saveData(); applyBackground(); renderBgConfig(); });
+  } else if (t === 'color') {
+    box.innerHTML = `<div class="set-row"><span>颜色</span><input type="color" id="bg-color" value="${s.background.color}"></div>`;
+    $('#bg-color').oninput = e => { s.background.color = e.target.value; saveData(); applyBackground(); };
+  } else if (t === 'image') {
+    box.innerHTML = `
+      <div class="set-row"><span>图片 URL</span><span class="grow" style="display:flex;gap:6px"><input type="url" id="bg-url" placeholder="https://…"><button class="btn ghost" id="bg-url-ok">应用</button></span></div>
+      <div class="set-row"><span>本地上传</span><button class="btn ghost" id="bg-upload">选择图片…</button></div>`;
+    $('#bg-url-ok').onclick = () => { const v = $('#bg-url').value.trim(); if (!v) return; s.background.value = v; saveData(); applyBackground(); toast('背景已更新'); };
+    $('#bg-upload').onclick = () => $('#bg-file').click();
+  } else box.innerHTML = '';
+}
+
+function renderEngineList() {
+  const list = $('#engine-list');
+  const engines = [...data.engines].sort((a, b) => a.order - b.order);
+  list.innerHTML = engines.map((e, i) => `
+    <div class="engine-row">
+      ${letterIconHtml(e.name, null, true)}
+      <span class="ename">${esc(e.name)}</span>
+      <span class="etag">${e.builtin ? '预置' : '自定义'}${e.isDefault ? ' · 默认' : ''}${e.enabled ? '' : ' · 已禁用'}</span>
+      <span class="spacer"></span>
+      <button class="mini-btn" data-a="up" ${i === 0 ? 'disabled' : ''}>↑</button>
+      <button class="mini-btn" data-a="down" ${i === engines.length - 1 ? 'disabled' : ''}>↓</button>
+      ${e.isDefault ? '' : `<button class="mini-btn" data-a="default" ${e.enabled ? '' : 'disabled'}>设为默认</button>`}
+      ${e.builtin ? `<button class="mini-btn" data-a="toggle">${e.enabled ? '禁用' : '启用'}</button>` : `<button class="mini-btn" data-a="edit">编辑</button><button class="mini-btn danger" data-a="del">删除</button>`}
+    </div>`).join('');
+
+  $$('.engine-row', list).forEach((row, i) => {
+    const e = engines[i];
+    row.querySelectorAll('.mini-btn').forEach(btn => btn.onclick = () => {
+      const a = btn.dataset.a;
+      if (a === 'up' || a === 'down') {
+        const j = a === 'up' ? i - 1 : i + 1;
+        [engines[i].order, engines[j].order] = [engines[j].order, engines[i].order];
+      } else if (a === 'default') {
+        data.engines.forEach(x => x.isDefault = x === e);
+      } else if (a === 'toggle') {
+        if (e.enabled) {
+          const rest = data.engines.filter(x => x.enabled && x !== e);
+          if (rest.length === 0) { toast('至少保留一个启用的搜索引擎'); return; }
+          e.enabled = false;
+          if (e.isDefault) { e.isDefault = false; rest[0].isDefault = true; toast(`默认引擎已切换为「${rest[0].name}」`); }
+        } else e.enabled = true;
+      } else if (a === 'edit') {
+        engineEditModal(e);
+        return;
+      } else if (a === 'del') {
+        if (e.isDefault) { toast('默认引擎不可删除，请先切换默认引擎'); return; }
+        data.engines = data.engines.filter(x => x !== e);
+      }
+      saveData(); renderEngineList(); renderHeader();
+    });
+  });
+}
+
+function engineEditModal(e) {
+  const { close } = openModal(`
+    <h3>编辑引擎</h3>
+    <div class="form-row"><label>名称</label><input type="text" id="ee-name" maxlength="12" value="${esc(e.name)}"></div>
+    <div class="form-row"><label>URL 模板（%s 为关键词占位符）</label><input type="text" id="ee-url" value="${esc(e.urlTemplate)}"></div>
+    <div class="form-actions"><button class="btn ghost" data-x="cancel">取消</button><button class="btn" data-x="ok">保存</button></div>`);
+  $('[data-x="cancel"]').onclick = close;
+  $('[data-x="ok"]').onclick = () => {
+    const name = $('#ee-name').value.trim(), tpl = $('#ee-url').value.trim();
+    if (!name || !tpl.includes('%s')) { toast('请填写名称，且 URL 模板需包含 %s'); return; }
+    Object.assign(e, { name, urlTemplate: tpl });
+    saveData(); renderEngineList(); renderHeader(); close(); toast('引擎已保存');
+  };
+}
+
+/* ================= 数据导入导出 ================= */
+function exportData() {
+  const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = `yiya-start-backup-${new Date().toISOString().slice(0, 10)}.json`;
+  a.click();
+  URL.revokeObjectURL(a.href);
+  toast('已导出备份文件');
+}
+
+function importData(e) {
+  const file = e.target.files[0];
+  e.target.value = '';
+  if (!file) return;
+  const reader = new FileReader();
+  reader.onload = () => {
+    let parsed;
+    try { parsed = JSON.parse(reader.result); } catch { toast('文件不是合法的 JSON'); return; }
+    if (!parsed || !Array.isArray(parsed.groups) || !Array.isArray(parsed.bookmarks) || !parsed.settings) { toast('文件格式不正确，无法导入'); return; }
+    if (!Array.isArray(parsed.engines) || parsed.engines.length === 0) { toast('备份文件缺少搜索引擎数据'); return; }
+    confirmModal('导入数据', `包含 ${parsed.groups.length} 个分组、${parsed.bookmarks.length} 个网址。<br>导入将<b>覆盖</b>当前账号数据（合并模式将在后续版本提供），确定继续吗？`, '覆盖导入', () => {
+      data = normalizeDoc(parsed);
+      saveData(); renderAll(); closeSettings(); toast('导入完成');
+    });
+  };
+  reader.readAsText(file);
+}
+
+/* ================= 账号 ================= */
+function changePwdModal() {
+  const { close } = openModal(`
+    <h3>修改密码</h3>
+    <div class="form-row"><label>当前密码</label><input type="password" id="cp-old"></div>
+    <div class="form-row"><label>新密码（至少 8 位，含字母和数字）</label><input type="password" id="cp-new"></div>
+    <div class="form-row"><label>确认新密码</label><input type="password" id="cp-new2"></div>
+    <div class="form-actions"><button class="btn ghost" data-x="cancel">取消</button><button class="btn" data-x="ok">保存</button></div>`);
+  $('[data-x="cancel"]').onclick = close;
+  $('[data-x="ok"]').onclick = async () => {
+    const oldPassword = $('#cp-old').value, newPassword = $('#cp-new').value;
+    if (newPassword !== $('#cp-new2').value) { toast('两次输入的新密码不一致'); return; }
+    try {
+      await api('/api/auth/password', { method: 'POST', body: { oldPassword, newPassword } });
+      close(); toast('密码已修改，其他设备需重新登录');
+    } catch (e) { toast(e.message); }
+  };
+}
+
+/* ================= 帮助 ================= */
+function helpModal() {
+  const { close } = openModal(`
+    <h3>使用说明</h3>
+    <ul class="help-list">
+      <li><b>搜索框</b>：回车用当前引擎搜索；输入时自动匹配收藏网址可直接打开；前缀切引擎：<b>g 天气</b>（Google）、<b>bd 天气</b>（百度）；快捷键 <b>/</b> 聚焦</li>
+      <li><b>网格 / 列表</b>：右上角按钮切换；列表模式下分组内容超出一屏设定比例时该分组<b>自动切网格</b>（设置中可调）</li>
+      <li><b>拖拽排序</b>：拖动卡片调整顺序、跨分组移动；拖动分组左侧 ⋮⋮ 手柄调整分组顺序</li>
+      <li><b>分组</b>：眼睛 = 隐藏/显示组内网址；箭头 = 折叠；⋯ = 重命名/删除/新建</li>
+      <li><b>网址</b>：悬停卡片出现编辑/删除；删除支持 5 秒撤销；内网地址自动标「内网」角标</li>
+      <li><b>多设备</b>：数据保存在服务端，其他设备登录同一账号自动同步</li>
+      <li><b>备份</b>：设置 → 数据 → 导出 JSON，建议定期备份</li>
+    </ul>
+    <div class="form-actions"><button class="btn" data-x="ok">知道了</button></div>`);
+  $('.modal [data-x="ok"]').onclick = close;
+}
+
+/* ================= 快捷键 ================= */
+document.addEventListener('keydown', e => {
+  if ($('#app-view').classList.contains('hidden')) return;
+  const inInput = /INPUT|TEXTAREA|SELECT/.test(document.activeElement?.tagName || '');
+  if (e.key === '/' && !inInput) { e.preventDefault(); $('#search-input').focus(); }
+  if (e.key === 'Escape') { closeAllDropdowns(); }
+  if ((e.key === 'n' || e.key === 'N') && !inInput) { e.preventDefault(); bookmarkModal(null, 'g_default'); }
+});
+
+/* ================= 视图切换 / 头部按钮 ================= */
+function initHeader() {
+  $('#view-toggle').onclick = () => {
+    data.settings.viewMode = data.settings.viewMode === 'grid' ? 'list' : 'grid';
+    saveData(); renderHeader(); renderGroups();
+  };
+  $('#add-bookmark-btn').onclick = () => bookmarkModal(null, 'g_default');
+  $('#settings-btn').onclick = () => openSettings();
+  $('#drawer-overlay').onclick = closeSettings;
+  $('#user-btn').onclick = ev => {
+    ev.stopPropagation();
+    const menu = $('#user-menu');
+    const wasHidden = menu.classList.contains('hidden');
+    closeAllDropdowns();
+    if (wasHidden) menu.classList.remove('hidden');
+  };
+  $('#user-menu').addEventListener('click', e => {
+    const act = e.target.closest('.dd-item')?.dataset.action;
+    if (act === 'logout') logout();
+    if (act === 'change-pwd') { closeAllDropdowns(); changePwdModal(); }
+  });
+  $('#help-btn').onclick = helpModal;
+  matchMedia('(prefers-color-scheme: dark)').addEventListener('change', () => { if (data?.settings.theme === 'auto') applyTheme(); });
+}
+
+/* ================= 初始化 ================= */
+(async function init() {
+  initAuth();
+  initHeader();
+  initSearch();
+  initDnd();
+  window.addEventListener('resize', debounce(() => { if (data) renderGroups(); }, 160));
+  window.addEventListener('focus', pullLatest);
+  window.addEventListener('beforeunload', () => { if (dirty) syncNow(); });
+
+  // 注册开关：关闭时隐藏注册页签
+  try {
+    const cfg = await api('/api/auth/config');
+    if (!cfg.allowRegistration) $('#tab-register').classList.add('hidden');
+  } catch { /* 忽略 */ }
+
+  // 已登录（Cookie 有效）则直接进入主界面
+  try {
+    const r = await api('/api/auth/me');
+    enterApp(r.user);
+  } catch {
+    $('#auth-view').classList.remove('hidden');
+    setTimeout(() => $('#auth-username').focus(), 60);
+  }
+})();

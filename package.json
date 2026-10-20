@@ -1,0 +1,14 @@
+{
+  "name": "yiya_start",
+  "version": "0.1.0",
+  "private": true,
+  "description": "个人导航页：轻量后端 + 多账号 + 搜索 + 分组收藏",
+  "type": "module",
+  "engines": {
+    "node": ">=22.5.0"
+  },
+  "scripts": {
+    "start": "node server/index.js",
+    "dev": "node --watch server/index.js"
+  }
+}

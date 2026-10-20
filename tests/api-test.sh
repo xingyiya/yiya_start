@@ -1,0 +1,76 @@
+#!/bin/bash
+# yiya_start API 冒烟测试（需服务已启动，BASE 可覆盖）
+BASE=${BASE:-http://127.0.0.1:3100}
+JAR_A=/tmp/cookies-alice.txt
+JAR_B=/tmp/cookies-bob.txt
+rm -f $JAR_A $JAR_B
+PASS=0; FAIL=0
+ok()   { PASS=$((PASS+1)); echo "  ✔ $1"; }
+bad()  { FAIL=$((FAIL+1)); echo "  ✘ $1 —— $2"; }
+check(){ # $1=描述 $2=实际 $3=期望
+  if [ "$2" = "$3" ]; then ok "$1"; else bad "$1" "期望 $3，实际 $2"; fi
+}
+
+echo "== 1. 注册与登录 =="
+R=$(curl -s -c $JAR_A -X POST $BASE/api/auth/register -H 'Content-Type: application/json' -d '{"username":"alice","password":"pass1234"}')
+echo "$R" | grep -q '"role":"admin"' && ok "首个注册用户 alice 为管理员" || bad "注册 alice" "$R"
+R=$(curl -s -c $JAR_B -X POST $BASE/api/auth/register -H 'Content-Type: application/json' -d '{"username":"bob","password":"pass1234"}')
+echo "$R" | grep -q '"role":"user"' && ok "第二个用户 bob 为普通用户" || bad "注册 bob" "$R"
+R=$(curl -s -X POST $BASE/api/auth/register -H 'Content-Type: application/json' -d '{"username":"alice","password":"pass1234"}')
+check "重复用户名返回 409" "$(echo $R | grep -o '已被占用')" "已被占用"
+R=$(curl -s -X POST $BASE/api/auth/register -H 'Content-Type: application/json' -d '{"username":"carol","password":"weak"}')
+check "弱密码被拒绝" "$(echo $R | grep -o '至少 8 位')" "至少 8 位"
+
+echo "== 2. 数据文档 =="
+R=$(curl -s -b $JAR_A $BASE/api/data)
+check "alice 初始 3 个预置引擎" "$(echo $R | grep -o '"builtin":true' | wc -l)" "3"
+check "初始含默认分组" "$(echo $R | grep -o 'g_default' | head -1)" "g_default"
+BASE_TS=$(echo $R | grep -o '"updatedAt":[0-9]*' | grep -o '[0-9]*')
+
+# alice 添加一个书签后保存
+NEW_DOC='{"version":1,"settings":{"theme":"dark"},"groups":[{"id":"g_default","name":"默认分组","order":0,"hidden":false,"collapsed":false,"isPrivate":false}],"bookmarks":[{"id":"b_t1","groupId":"g_default","name":"测试站","url":"http://192.168.1.1:8080","order":0}],"engines":[]}'
+R=$(curl -s -b $JAR_A -X PUT $BASE/api/data -H 'Content-Type: application/json' -d "{\"doc\":$NEW_DOC,\"baseUpdatedAt\":$BASE_TS}")
+NEW_TS=$(echo $R | grep -o '"updatedAt":[0-9]*' | grep -o '[0-9]*')
+[ -n "$NEW_TS" ] && ok "PUT /api/data 保存成功" || bad "保存数据" "$R"
+R=$(curl -s -b $JAR_A $BASE/api/data)
+check "读取到已保存的书签" "$(echo $R | grep -o '测试站')" "测试站"
+# 用旧 base 再保存 → 应 409
+CODE=$(curl -s -o /dev/null -w "%{http_code}" -b $JAR_A -X PUT $BASE/api/data -H 'Content-Type: application/json' -d "{\"doc\":$NEW_DOC,\"baseUpdatedAt\":$BASE_TS}")
+check "过期 baseUpdatedAt 触发 409 冲突" "$CODE" "409"
+# bob 的数据与 alice 隔离
+R=$(curl -s -b $JAR_B $BASE/api/data)
+echo "$R" | grep -q '测试站' && bad "数据隔离" "bob 看到了 alice 的书签" || ok "bob 与 alice 数据隔离"
+
+echo "== 3. 登录限流 =="
+for i in 1 2 3 4 5; do curl -s -o /dev/null -X POST $BASE/api/auth/login -H 'Content-Type: application/json' -d '{"username":"bob","password":"wrong123"}'; done
+R=$(curl -s -X POST $BASE/api/auth/login -H 'Content-Type: application/json' -d '{"username":"bob","password":"pass1234"}')
+check "5 次失败后正确密码也被锁定(429 文案)" "$(echo $R | grep -o '分钟后再试')" "分钟后再试"
+
+echo "== 4. 上传与访问控制 =="
+# 1x1 PNG
+PNG_B64="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="
+R=$(curl -s -b $JAR_A -X POST $BASE/api/upload -H 'Content-Type: application/json' -d "{\"kind\":\"background\",\"filename\":\"bg.png\",\"dataBase64\":\"$PNG_B64\"}")
+UP_PATH=$(echo $R | grep -o '/uploads/[^"]*')
+[ -n "$UP_PATH" ] && ok "上传背景图成功: $UP_PATH" || bad "上传" "$R"
+CODE=$(curl -s -o /dev/null -w "%{http_code}" -b $JAR_A "$BASE$UP_PATH")
+check "本人可访问上传文件" "$CODE" "200"
+CODE=$(curl -s -o /dev/null -w "%{http_code}" -b $JAR_B "$BASE$UP_PATH")
+check "他人访问上传文件被 403" "$CODE" "403"
+CODE=$(curl -s -o /dev/null -w "%{http_code}" "$BASE$UP_PATH")
+check "未登录访问上传文件被 401" "$CODE" "401"
+
+echo "== 5. 其他 =="
+CODE=$(curl -s -o /dev/null -w "%{http_code}" -b $JAR_A "$BASE/api/favicon?url=http://nonexistent-host-12345.invalid")
+check "favicon 抓取失败返回 404（前端回退字母图标）" "$CODE" "404"
+CODE=$(curl -s -o /dev/null -w "%{http_code}" "$BASE/js/app.js")
+check "静态文件可访问" "$CODE" "200"
+CODE=$(curl -s -o /dev/null -w "%{http_code}" "$BASE/../server/index.js")
+check "路径穿越被拒绝" "$CODE" "404"
+R=$(curl -s -b $JAR_A -X POST $BASE/api/auth/password -H 'Content-Type: application/json' -d '{"oldPassword":"pass1234","newPassword":"newpass123"}')
+check "修改密码成功" "$(echo $R | grep -o 'ok' | head -1)" "ok"
+R=$(curl -s -X POST $BASE/api/auth/login -H 'Content-Type: application/json' -d '{"username":"alice","password":"newpass123"}')
+check "新密码可登录" "$(echo $R | grep -o '"username":"alice"')" '"username":"alice"'
+
+echo ""
+echo "通过 $PASS 项，失败 $FAIL 项"
+[ $FAIL -eq 0 ]
