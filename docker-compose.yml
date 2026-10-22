@@ -1,0 +1,21 @@
+services:
+  yiya-start:
+    build:
+      context: .
+    image: yiya-start:latest
+    container_name: yiya-start
+    restart: unless-stopped
+    ports:
+      - "${HOST_PORT:-3000}:3000"
+    environment:
+      ALLOW_REGISTRATION: "${ALLOW_REGISTRATION:-true}"
+      FAVICON_MIRROR: "${FAVICON_MIRROR:-}"
+      FAVICON_DEBUG: "${FAVICON_DEBUG:-}"
+    volumes:
+      # 直接使用仓库下的 data 目录，便于备份和迁移
+      - ./data:/data
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"

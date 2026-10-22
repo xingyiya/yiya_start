@@ -15,6 +15,7 @@
 - ☁️ 多设备同步：数据存服务端（SQLite），登录即同步，冲突自动合并
 - 💾 备份迁移：一键导出/导入 JSON
 - 🏠 公网/内网双地址：同一网址可同时保存公网与内网地址，顶部一键切换模式；只填一个地址时始终打开它
+- 🐳 Docker 部署：内置 Dockerfile 与 Compose 配置，数据目录挂载持久化
 
 ## 快速开始
 
@@ -26,6 +27,50 @@ node server/index.js        # 或 npm start
 
 打开 http://localhost:3000 ，注册账号即可使用（首个注册用户为管理员）。
 
+## Docker 部署
+
+已提供 [Dockerfile](Dockerfile) 与 [docker-compose.yml](docker-compose.yml)，容器使用 Node 24 Alpine，数据通过宿主机的 `./data` 目录持久化。
+
+### 1. 准备
+
+```bash
+cp .env.example .env
+mkdir -p data
+```
+
+容器内以 `node` 用户（UID 1000）运行。如果宿主机目录权限不匹配，需要授权：
+
+```bash
+sudo chown -R 1000:1000 data
+```
+
+已有旧数据时，直接把原来的 `data/` 内容放到项目下的 `data/` 即可。如果之前用 `node server/index.js` 直接运行过，请先停止本地进程，避免两个进程同时读写同一个 SQLite 数据库。
+
+### 2. 构建并启动
+
+```bash
+docker compose up -d --build
+```
+
+访问 `http://服务器IP:3000`。首个注册账号为管理员；创建管理员后建议在 `.env` 中设置 `ALLOW_REGISTRATION=false`，再执行 `docker compose up -d` 关闭注册。
+
+### 3. 常用命令
+
+```bash
+docker compose logs -f          # 查看日志
+docker compose restart          # 重启
+docker compose down             # 停止并移除容器
+docker compose up -d --build    # 更新代码后重新构建
+```
+
+### 4. 数据与备份
+
+- 数据目录：`./data`（`yiya.db`、上传文件、favicon 缓存）
+- 备份时建议先 `docker compose stop`，再复制整个 `data/` 目录
+- 宿主机端口通过 `.env` 的 `HOST_PORT` 修改，容器内部始终监听 `3000`
+- 生产环境建议置于 HTTPS 反向代理之后
+- 容器默认使用 bridge 网络，通常可访问宿主机所在局域网；若内网访问受限，可在 Compose 中使用 `network_mode: host`（仅 Linux）并移除 `ports` 配置
+
 ### 环境变量
 
 | 变量 | 默认值 | 说明 |
@@ -36,6 +81,8 @@ node server/index.js        # 或 npm start
 | `ALLOW_REGISTRATION` | `true` | 设为 `false` 关闭注册（仅已有账号可登录） |
 | `FAVICON_MIRROR` | 空 | 可选。favicon 第三方镜像兜底（`%s` 为域名占位符），用于少数 WAF 拦截服务器直连的站点，如 `https://favicon.cccyun.cc/%s` |
 | `FAVICON_DEBUG` | 空 | 设为 `1` 输出 favicon 抓取调试日志 |
+
+> Docker 部署时容器内端口固定为 `3000`，宿主机端口通过 `.env` 的 `HOST_PORT` 配置。
 
 生产部署建议置于 HTTPS 反向代理之后（Cookie 为 HttpOnly + SameSite=Strict）。
 

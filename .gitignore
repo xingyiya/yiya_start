@@ -5,6 +5,10 @@ data/
 node_modules/
 dist/
 
+# 本地环境变量
+.env
+.env.local
+
 # 日志与系统文件
 *.log
 .DS_Store
