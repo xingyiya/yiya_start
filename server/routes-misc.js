@@ -12,6 +12,10 @@ const FAVICON_FAIL_TTL = 3600e3;      // 失败结果只缓存 1 小时（瞬时
 const UPLOAD_LIMIT = 8 * 1024 * 1024; // 上传限制 8MB（base64 前）
 const ICON_MAX = 1024 * 1024;         // 图标最大 1MB
 const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36';
+// 部分 SPA / 后台系统不写 <link rel="icon">，而是由 JS 注入或放在常见静态路径
+const COMMON_ICON_PATHS = ['/favicon.png', '/favicon.svg', '/apple-touch-icon.png', '/public/favicon.png', '/assets/favicon.png', '/static/favicon.png'];
+// 缓存键版本：抓取策略升级后强制重新尝试，避免旧的失败缓存影响
+const FAVICON_CACHE_VERSION = 'v2:';
 
 function extOf(filename = '') {
   const m = filename.toLowerCase().match(/\.([a-z0-9]+)$/);
@@ -96,15 +100,57 @@ function extractIconCandidates(html, pageUrl) {
   return candidates.sort((a, b) => a.score - b.score).map(c => c.abs);
 }
 
+/** 抓取文本资源（如 web app manifest），限制大小 */
+async function tryFetchText(target, timeoutMs = 4000) {
+  try {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+    const resp = await fetch(target, {
+      signal: ctrl.signal,
+      redirect: 'follow',
+      headers: { 'User-Agent': UA, 'Accept': 'application/manifest+json, application/json, */*' },
+    });
+    clearTimeout(timer);
+    if (!resp.ok) return null;
+    const buf = Buffer.from(await resp.arrayBuffer());
+    if (!buf.length || buf.length > 512 * 1024) return null;
+    return buf.toString('utf8');
+  } catch {
+    return null;
+  }
+}
+
+/** 从 web app manifest 中提取图标地址 */
+async function manifestIconCandidates(html, pageUrl) {
+  const manifestTag = [...html.matchAll(/<link\b[^>]*>/gi)]
+    .map(m => m[0])
+    .find(tag => /rel\s*=\s*["'][^"']*\bmanifest\b/i.test(tag));
+  const href = manifestTag?.match(/href\s*=\s*["']([^"']+)["']/i)?.[1];
+  if (!href) return [];
+
+  let manifestUrl;
+  try { manifestUrl = new URL(href, pageUrl).href; } catch { return []; }
+  const text = await tryFetchText(manifestUrl);
+  if (!text) return [];
+
+  let json;
+  try { json = JSON.parse(text); } catch { return []; }
+  return (Array.isArray(json.icons) ? json.icons : [])
+    .filter(icon => icon && typeof icon.src === 'string' && !icon.src.startsWith('data:'))
+    .map(icon => { try { return new URL(icon.src, manifestUrl).href; } catch { return null; } })
+    .filter(Boolean);
+}
+
 /** 从缓存或源站获取 favicon；返回 { file } 或 null */
 async function resolveFavicon(target, { refresh = false } = {}) {
   let url;
   try { url = new URL(target); } catch { return null; }
   if (url.protocol !== 'http:' && url.protocol !== 'https:') return null;
   const host = url.host; // 含端口，内网地址各自独立缓存
+  const cacheKey = FAVICON_CACHE_VERSION + host;
 
   if (!refresh) {
-    const cached = db.prepare('SELECT file, fetched_at FROM favicons WHERE host = ?').get(host);
+    const cached = db.prepare('SELECT file, fetched_at FROM favicons WHERE host = ?').get(cacheKey);
     if (cached) {
       const ttl = cached.file ? FAVICON_TTL : FAVICON_FAIL_TTL;
       if (now() - cached.fetched_at < ttl) {
@@ -117,62 +163,90 @@ async function resolveFavicon(target, { refresh = false } = {}) {
   let hit = await tryFetchImage(`${url.protocol}//${host}/favicon.ico`);
   if (process.env.FAVICON_DEBUG) console.log(`[favicon] ${host} step1(ico):`, hit ? 'OK' : 'fail');
 
-  // 第 2 步：抓取首页 HTML，解析 <link rel="icon"> / apple-touch-icon
+  // 第 2 步：抓取首页 HTML，解析 <link rel="icon"> / apple-touch-icon，再尝试 manifest 图标
   if (!hit) {
-    const html = await tryFetchHtml(`${url.protocol}//${host}/`);
+    const pageUrl = `${url.protocol}//${host}/`;
+    const html = await tryFetchHtml(pageUrl);
     if (process.env.FAVICON_DEBUG) console.log(`[favicon] ${host} step2(html):`, html ? html.length + ' chars' : 'fail');
     if (html) {
-      const candidates = extractIconCandidates(html, `${url.protocol}//${host}/`);
+      let candidates = extractIconCandidates(html, pageUrl);
       if (process.env.FAVICON_DEBUG) console.log(`[favicon] ${host} candidates:`, candidates);
       for (const candidate of candidates) {
         hit = await tryFetchImage(candidate);
         if (process.env.FAVICON_DEBUG) console.log(`[favicon] ${host} try ${candidate}:`, hit ? 'OK' : 'fail');
         if (hit) break;
       }
+
+      if (!hit) {
+        candidates = await manifestIconCandidates(html, pageUrl);
+        if (process.env.FAVICON_DEBUG) console.log(`[favicon] ${host} manifest candidates:`, candidates);
+        for (const candidate of candidates) {
+          hit = await tryFetchImage(candidate);
+          if (process.env.FAVICON_DEBUG) console.log(`[favicon] ${host} try ${candidate}:`, hit ? 'OK' : 'fail');
+          if (hit) break;
+        }
+      }
     }
   }
 
-  // 第 3 步（可选）：第三方镜像兜底。部分站点（如 B 站）用 WAF 拦截服务器直连，
+  // 第 3 步：常见静态路径兜底（部分后台/SPA 的图标由 JS 动态注入）
+  if (!hit) {
+    for (const iconPath of COMMON_ICON_PATHS) {
+      hit = await tryFetchImage(`${url.protocol}//${host}${iconPath}`, 2500);
+      if (process.env.FAVICON_DEBUG) console.log(`[favicon] ${host} common ${iconPath}:`, hit ? 'OK' : 'fail');
+      if (hit) break;
+    }
+  }
+
+  // 第 4 步（可选）：第三方镜像兜底。部分站点（如 B 站）用 WAF 拦截服务器直连，
   // 可通过环境变量 FAVICON_MIRROR 配置镜像模板（%s 为域名占位符），
   // 如 FAVICON_MIRROR="https://api.iowen.cn/favicon/%s.png"
   if (!hit && process.env.FAVICON_MIRROR) {
     hit = await tryFetchImage(process.env.FAVICON_MIRROR.replace('%s', host));
-    if (process.env.FAVICON_DEBUG) console.log(`[favicon] ${host} step3(mirror):`, hit ? 'OK' : 'fail');
+    if (process.env.FAVICON_DEBUG) console.log(`[favicon] ${host} step4(mirror):`, hit ? 'OK' : 'fail');
   }
 
   let file = null;
   if (hit) {
-    file = createHash('sha256').update(host).digest('hex').slice(0, 24) + '.' + hit.ext;
+    file = createHash('sha256').update(`${cacheKey}|${hit.ext}`).digest('hex').slice(0, 24) + '.' + hit.ext;
     await writeFile(path.join(FAVICON_DIR, file), hit.buf);
   }
   db.prepare(`
     INSERT INTO favicons (host, file, fetched_at) VALUES (?,?,?)
     ON CONFLICT(host) DO UPDATE SET file = excluded.file, fetched_at = excluded.fetched_at`)
-    .run(host, file, now());
+    .run(cacheKey, file, now());
   return file ? { file } : null;
 }
 
 export const miscRoutes = {
-  /** GET /api/favicon?url=<目标网址>[&refresh=1] — 返回图标图片，失败 404（前端回退字母图标） */
+  /** GET /api/favicon?url=<目标网址>[&url=<备用网址>][&refresh=1] — 返回图标图片，失败 404（前端回退字母图标） */
   async 'GET /api/favicon'(req, res, { query, user }) {
-    const target = query.get('url') || '';
+    const targets = query.getAll('url').filter(Boolean).slice(0, 4);
+    if (!targets.length) return sendJson(res, 404, { error: 'no favicon' });
     const refresh = query.get('refresh') === '1' && !!user;
     // 未登录访客只允许抓取共享站点中出现过的主机，避免公开的抓取接口被用于探测内网
+    let finalTargets = targets;
     if (!user) {
-      let host = '';
-      try { host = new URL(target).host; } catch { /* 非法地址直接按失败处理 */ }
-      if (!host || !sharedHostSet().has(host)) return sendJson(res, 404, { error: 'no favicon' });
+      const sharedHosts = sharedHostSet();
+      finalTargets = targets.filter(target => {
+        try { return sharedHosts.has(new URL(target).host); } catch { return false; }
+      });
+      if (!finalTargets.length) return sendJson(res, 404, { error: 'no favicon' });
     }
-    const hit = await resolveFavicon(target, { refresh });
-    if (!hit) return sendJson(res, 404, { error: 'no favicon' });
-    const ext = extOf(hit.file);
-    const buf = await readFile(path.join(FAVICON_DIR, hit.file));
-    res.writeHead(200, {
-      'Content-Type': MIME[ext] || 'application/octet-stream',
-      'Content-Length': buf.length,
-      'Cache-Control': 'public, max-age=604800',
-    });
-    res.end(buf);
+    for (const target of finalTargets) {
+      const hit = await resolveFavicon(target, { refresh });
+      if (!hit) continue;
+      const ext = extOf(hit.file);
+      const buf = await readFile(path.join(FAVICON_DIR, hit.file));
+      res.writeHead(200, {
+        'Content-Type': MIME[ext] || 'application/octet-stream',
+        'Content-Length': buf.length,
+        'Cache-Control': 'public, max-age=604800',
+      });
+      res.end(buf);
+      return;
+    }
+    sendJson(res, 404, { error: 'no favicon' });
   },
 
   /**

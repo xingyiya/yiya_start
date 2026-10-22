@@ -36,7 +36,10 @@ function normalizeUrl(input) {
 
 /** favicon 走后端代理（内网地址也可抓取，前提是服务器与其同网络）；ver 用于手动刷新后绕过浏览器缓存 */
 function faviconFor(url, ver) {
-  return '/api/favicon?url=' + encodeURIComponent(url) + (ver ? '&v=' + ver : '');
+  const urls = [...new Set((Array.isArray(url) ? url : [url]).filter(Boolean))];
+  if (!urls.length) return '';
+  const qs = urls.map(u => 'url=' + encodeURIComponent(u)).join('&');
+  return '/api/favicon?' + qs + (ver ? '&v=' + ver : '');
 }
 
 /* ---------- 图标（内联 SVG） ---------- */
@@ -531,19 +534,22 @@ function currentEngine() {
   return data.engines.find(e => e.isDefault && e.enabled) || data.engines.find(e => e.enabled) || data.engines[0];
 }
 
-function letterIconHtml(name, url, small = false, ver = '', icon = '') {
+function letterIconHtml(name, url, small = false, ver = '', icon = '', badgeUrl = null) {
   const hue = hashHue(name);
-  const fav = icon || (url ? faviconFor(url, ver) : null);
+  const urls = (Array.isArray(url) ? url : [url]).filter(Boolean);
+  const effective = badgeUrl ?? urls[0] ?? '';
+  const fav = icon || (urls.length ? faviconFor(urls, ver) : null);
   return `<span class="letter-icon${small ? ' small' : ''}" style="background:hsl(${hue},55%,48%)">
     <span>${esc([...name][0] || '?')}</span>
     ${fav ? `<img src="${esc(fav)}" onerror="this.remove()" alt="">` : ''}
-    ${url && isInternalUrl(url) ? '<span class="badge-intranet">内网</span>' : ''}
+    ${effective && isInternalUrl(effective) ? '<span class="badge-intranet">内网</span>' : ''}
   </span>`;
 }
 
-/** 书签图标：优先自定义图标，其次自动 favicon */
+/** 书签图标：优先自定义图标，其次自动 favicon；双地址时优先公网，失败再回退内网 */
 function iconHtml(b, small = false) {
-  return letterIconHtml(b.name, bookmarkUrl(b), small, b.iconVer || '', b.icon || '');
+  const urls = [b.publicUrl, b.intranetUrl].filter(Boolean);
+  return letterIconHtml(b.name, urls, small, b.iconVer || '', b.icon || '', bookmarkUrl(b));
 }
 
 function renderHeader() {
@@ -850,15 +856,31 @@ function bookmarkModal(b, presetGroupId, presetSrc) {
     return netMode() === 'intranet' ? (lan || pub) : (pub || lan);
   };
 
+  // 只对看起来完整的地址抓取预览图标，避免输入过程中产生大量无效请求
+  const previewUrl = () => {
+    const pubRaw = $('#bm-url').value.trim();
+    const lanRaw = $('#bm-intranet-url').value.trim();
+    const raw = netMode() === 'intranet' ? (lanRaw || pubRaw) : (pubRaw || lanRaw);
+    const url = formPrimaryUrl();
+    if (!url) return '';
+    try {
+      const host = new URL(url).hostname;
+      const explicitScheme = /^[a-z][a-z0-9+.-]*:\/\//i.test(raw);
+      if (explicitScheme || host.includes('.') || host === 'localhost' || host.startsWith('[')) return url;
+    } catch { /* 忽略 */ }
+    return '';
+  };
+
   const updatePreview = () => {
     const name = $('#bm-name').value.trim() || '?';
-    const url = formPrimaryUrl() || '';
+    const url = previewUrl();
     const icon = $('#bm-icon-url').value.trim();
     $('#bm-icon-preview').innerHTML = letterIconHtml(name, url, false, isEdit ? (b.iconVer || '') : '', icon);
   };
+  const previewSoon = debounce(updatePreview, 400);
   $('#bm-name').addEventListener('input', updatePreview);
-  $('#bm-url').addEventListener('input', updatePreview);
-  $('#bm-intranet-url').addEventListener('input', updatePreview);
+  $('#bm-url').addEventListener('input', previewSoon);
+  $('#bm-intranet-url').addEventListener('input', previewSoon);
   $('#bm-icon-url').addEventListener('input', updatePreview);
   updatePreview();
 
@@ -887,13 +909,13 @@ function bookmarkModal(b, presetGroupId, presetSrc) {
   // 清空自定义图标并强制刷新服务端 favicon 缓存
   $('#bm-icon-auto').addEventListener('click', async () => {
     $('#bm-icon-url').value = '';
-    const url = formPrimaryUrl();
-    if (!url) { updatePreview(); return; }
+    const urls = [normalizeUrl($('#bm-url').value), normalizeUrl($('#bm-intranet-url').value)].filter(Boolean);
+    if (!urls.length) { updatePreview(); return; }
     const btn = $('#bm-icon-auto');
     btn.disabled = true;
     btn.textContent = '抓取中…';
     try {
-      await api('/api/favicon?url=' + encodeURIComponent(url) + '&refresh=1');
+      await api(faviconFor(urls) + '&refresh=1');
       if (isEdit) b.iconVer = Date.now();
       toast('已切换为自动图标，保存后生效');
     } catch {
