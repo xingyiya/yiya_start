@@ -483,6 +483,7 @@ function renderHeader() {
     : '当前公网模式：同时配置两种地址时打开公网地址';
   $('#add-bookmark-btn').classList.toggle('hidden', !currentUser);
   $('#settings-btn').classList.toggle('hidden', !currentUser);
+  $('#user-menu-users').classList.toggle('hidden', !isAdmin());
   $('#user-btn').textContent = currentUser ? currentUser.username[0].toUpperCase() : '登录';
   $('#user-btn').classList.toggle('guest', !currentUser);
 }
@@ -1161,6 +1162,12 @@ function renderDrawer() {
       </section>
 
       ${isAdmin() ? `
+      <section id="sec-users">
+        <h3>用户管理（管理员）</h3>
+        <p class="hint-text" style="margin-bottom:10px">查看全部账号，新建用户、禁用/启用、设置管理员、重置密码或删除账号。</p>
+        <div class="set-row"><span>账号列表</span><button class="btn ghost" id="btn-manage-users">管理用户</button></div>
+      </section>
+
       <section id="sec-shared">
         <h3>共享站点（管理员）</h3>
         <p class="hint-text" style="margin-bottom:10px">共享站点对所有人可见，未登录访客也能浏览；仅管理员可以编辑。</p>
@@ -1248,6 +1255,7 @@ function bindDrawerEvents() {
   });
   $('#btn-chpwd').onclick = changePwdModal;
   $('#btn-logout').onclick = logout;
+  $('#btn-manage-users')?.addEventListener('click', () => { closeSettings(); openUserManager(); });
   $('#btn-add-shared-group')?.addEventListener('click', () => groupModal(null, 'shared'));
 }
 
@@ -1376,6 +1384,147 @@ function changePwdModal() {
   };
 }
 
+/* ================= 用户管理（管理员） ================= */
+async function openUserManager() {
+  if (!isAdmin()) { toast('仅管理员可管理用户'); return; }
+  const { overlay, close } = openModal(`
+    <h3>用户管理</h3>
+    <div id="um-list" class="um-list"><p class="hint-text">加载中…</p></div>
+    <div class="um-add">
+      <h4>新建用户</h4>
+      <div class="um-add-grid">
+        <div class="form-row"><label>用户名</label><input type="text" id="um-new-name" maxlength="20" placeholder="3~20 位字母/数字/下划线"></div>
+        <div class="form-row"><label>初始密码</label><input type="password" id="um-new-pass" placeholder="至少 8 位，含字母和数字"></div>
+        <div class="form-row"><label>角色</label><select id="um-new-role"><option value="user">普通用户</option><option value="admin">管理员</option></select></div>
+      </div>
+      <div class="form-actions"><button class="btn" id="um-add-btn">创建用户</button></div>
+    </div>
+    <div class="form-actions"><button class="btn ghost" data-x="close">关闭</button></div>`);
+  overlay.querySelector('.modal').classList.add('modal-wide');
+  overlay.querySelector('[data-x="close"]').onclick = close;
+
+  const listEl = overlay.querySelector('#um-list');
+  let users = [];
+
+  const userRowHtml = u => {
+    const self = u.id === currentUser.id;
+    return `<div class="um-row" data-id="${u.id}">
+      <div class="um-main">
+        <span class="um-name">${esc(u.username)}${self ? '<span class="um-self">当前账号</span>' : ''}</span>
+        <span class="um-meta">${u.role === 'admin' ? '管理员' : '普通用户'} · ${u.disabled ? '已禁用' : '正常'} · ${new Date(u.createdAt).toLocaleDateString()}</span>
+      </div>
+      <div class="um-actions">
+        ${self ? '' : `
+          <button class="btn ghost mini" data-act="password">重置密码</button>
+          <button class="btn ghost mini" data-act="toggle">${u.disabled ? '启用' : '禁用'}</button>
+          <button class="btn ghost mini" data-act="role">${u.role === 'admin' ? '设为普通' : '设为管理员'}</button>
+          <button class="btn danger mini" data-act="delete">删除</button>`}
+      </div>
+    </div>`;
+  };
+
+  const bindRowActions = () => {
+    listEl.querySelectorAll('.um-row').forEach(rowEl => {
+      const u = users.find(x => x.id === rowEl.dataset.id);
+      if (!u) return;
+      const on = (act, fn) => rowEl.querySelector(`[data-act="${act}"]`)?.addEventListener('click', fn);
+
+      on('password', () => resetUserPassword(u));
+      on('toggle', () => confirmModal(
+        u.disabled ? '启用用户' : '禁用用户',
+        u.disabled
+          ? `确定启用「${esc(u.username)}」吗？`
+          : `禁用后「${esc(u.username)}」将立即退出登录，且无法再次登录。确定继续吗？`,
+        u.disabled ? '启用' : '禁用',
+        async () => {
+          try {
+            await api('/api/admin/users/update', { method: 'POST', body: { id: u.id, disabled: !u.disabled } });
+            toast(u.disabled ? '用户已启用' : '用户已禁用');
+            refresh();
+          } catch (e) { toast(e.message); }
+        },
+        !u.disabled,
+      ));
+      on('role', () => confirmModal(
+        '修改角色',
+        `将「${esc(u.username)}」${u.role === 'admin' ? '降为普通用户' : '设为管理员'}？`,
+        '确定',
+        async () => {
+          try {
+            await api('/api/admin/users/update', { method: 'POST', body: { id: u.id, role: u.role === 'admin' ? 'user' : 'admin' } });
+            toast('角色已修改');
+            refresh();
+          } catch (e) { toast(e.message); }
+        },
+        false,
+      ));
+      on('delete', () => confirmModal(
+        '删除用户',
+        `将永久删除「${esc(u.username)}」及其全部收藏、设置和上传文件，<b>不可恢复</b>。确定继续吗？`,
+        '删除用户',
+        async () => {
+          try {
+            await api('/api/admin/users/delete', { method: 'POST', body: { id: u.id } });
+            toast('用户已删除');
+            refresh();
+          } catch (e) { toast(e.message); }
+        },
+      ));
+    });
+  };
+
+  const refresh = async () => {
+    try {
+      const r = await api('/api/admin/users');
+      users = r.users;
+      listEl.innerHTML = users.map(userRowHtml).join('');
+      bindRowActions();
+    } catch (e) {
+      listEl.innerHTML = `<p class="hint-text">加载失败：${esc(e.message)}</p>`;
+    }
+  };
+
+  overlay.querySelector('#um-add-btn').onclick = async () => {
+    const username = overlay.querySelector('#um-new-name').value.trim();
+    const password = overlay.querySelector('#um-new-pass').value;
+    const role = overlay.querySelector('#um-new-role').value;
+    try {
+      await api('/api/admin/users', { method: 'POST', body: { username, password, role } });
+      overlay.querySelector('#um-new-name').value = '';
+      overlay.querySelector('#um-new-pass').value = '';
+      overlay.querySelector('#um-new-role').value = 'user';
+      toast(`已创建用户「${username}」`);
+      refresh();
+    } catch (e) { toast(e.message); }
+  };
+
+  await refresh();
+}
+
+function resetUserPassword(u) {
+  const { overlay, close } = openModal(`
+    <h3>重置密码</h3>
+    <p class="hint-text" style="margin-bottom:14px">为「${esc(u.username)}」设置新密码。保存后该用户所有设备将退出登录。</p>
+    <div class="form-row"><label>新密码</label><input type="password" id="um-pwd" placeholder="至少 8 位，含字母和数字"></div>
+    <div class="form-row"><label>确认新密码</label><input type="password" id="um-pwd2"></div>
+    <div class="form-actions">
+      <button class="btn ghost" data-x="cancel">取消</button>
+      <button class="btn" data-x="ok">保存</button>
+    </div>`);
+  const q = s => overlay.querySelector(s);
+  q('[data-x="cancel"]').onclick = close;
+  q('#um-pwd').focus();
+  q('[data-x="ok"]').onclick = async () => {
+    const password = q('#um-pwd').value;
+    if (password !== q('#um-pwd2').value) { toast('两次输入的密码不一致'); return; }
+    try {
+      await api('/api/admin/users/password', { method: 'POST', body: { id: u.id, password } });
+      close();
+      toast(`已重置「${u.username}」的密码`);
+    } catch (e) { toast(e.message); }
+  };
+}
+
 /* ================= 帮助 ================= */
 function helpModal() {
   const { close } = openModal(`
@@ -1389,6 +1538,7 @@ function helpModal() {
       <li><b>公网 / 内网</b>：顶部切换打开模式；网址可同时保存公网和内网地址，两者都填时按模式打开，只填一个时始终打开该地址</li>
       <li><b>图标</b>：默认自动抓取网站 favicon；编辑网址时可填写图标 URL 或上传图片，也可随时切回自动图标</li>
       <li><b>共享站点</b>：标记「共享」的分组所有人可见（含未登录访客），由管理员统一维护；其余为个人私有收藏，仅自己可见</li>
+      <li><b>用户管理（管理员）</b>：右上角账号菜单 → 用户管理，可新建用户、禁用/启用、设置管理员、重置密码或删除账号</li>
       <li><b>多设备</b>：数据保存在服务端，其他设备登录同一账号自动同步</li>
       <li><b>备份</b>：设置 → 数据 → 导出 JSON，建议定期备份</li>
     </ul>
@@ -1433,6 +1583,7 @@ function initHeader() {
     const act = e.target.closest('.dd-item')?.dataset.action;
     if (act === 'logout') logout();
     if (act === 'change-pwd') { closeAllDropdowns(); changePwdModal(); }
+    if (act === 'users') { closeAllDropdowns(); openUserManager(); }
   });
   $('#help-btn').onclick = helpModal;
   matchMedia('(prefers-color-scheme: dark)').addEventListener('change', () => { if (data?.settings.theme === 'auto') applyTheme(); });

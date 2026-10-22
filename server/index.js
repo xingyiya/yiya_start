@@ -5,6 +5,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { authRoutes } from './routes-auth.js';
 import { dataRoutes } from './routes-data.js';
+import { adminRoutes } from './routes-admin.js';
 import { sharedRoutes } from './routes-shared.js';
 import { miscRoutes } from './routes-misc.js';
 import { getSessionUser, SESSION_COOKIE } from './auth.js';
@@ -16,7 +17,7 @@ const WEB_DIR = path.join(__dirname, '..', 'web');
 const PORT = Number(process.env.PORT || 3000);
 const HOST = process.env.HOST || '0.0.0.0';
 
-const routes = { ...authRoutes, ...dataRoutes, ...sharedRoutes, ...miscRoutes };
+const routes = { ...authRoutes, ...dataRoutes, ...adminRoutes, ...sharedRoutes, ...miscRoutes };
 const PUBLIC_ROUTES = new Set([
   'POST /api/auth/login', 'POST /api/auth/register', 'GET /api/auth/config',
   'GET /api/shared', 'GET /api/favicon',

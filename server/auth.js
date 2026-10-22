@@ -51,6 +51,11 @@ export function destroyOtherSessions(userId, currentToken) {
   db.prepare('DELETE FROM sessions WHERE user_id = ? AND token != ?').run(userId, currentToken);
 }
 
+/** 使用户全部会话失效（禁用/删除用户、管理员重置密码时调用） */
+export function destroyUserSessions(userId) {
+  db.prepare('DELETE FROM sessions WHERE user_id = ?').run(userId);
+}
+
 /* ================= 登录限流（5 次失败锁 10 分钟） ================= */
 const attempts = new Map(); // key -> { count, lockUntil }
 const LOCK_AFTER = 5;
@@ -78,13 +83,13 @@ export function clearLoginFail(key) {
 }
 
 /* ================= 用户 ================= */
-export function createUser(username, password) {
+export function createUser(username, password, role = '') {
   const id = uid('u_');
   const count = db.prepare('SELECT COUNT(*) AS c FROM users').get().c;
-  const role = count === 0 ? 'admin' : 'user'; // 首个注册用户为管理员
+  const finalRole = role === 'admin' || role === 'user' ? role : (count === 0 ? 'admin' : 'user');
   db.prepare('INSERT INTO users (id, username, password_hash, role, created_at) VALUES (?,?,?,?,?)')
-    .run(id, username, hashPassword(password), role, now());
-  return { id, username, role };
+    .run(id, username, hashPassword(password), finalRole, now());
+  return { id, username, role: finalRole };
 }
 
 export function findUserByName(username) {

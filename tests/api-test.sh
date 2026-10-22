@@ -82,7 +82,43 @@ check "未登录可访问共享图标" "$CODE" "200"
 CODE=$(curl -s -o /dev/null -w "%{http_code}" -b $JAR_B -X POST $BASE/api/upload -H 'Content-Type: application/json' -d "{\"kind\":\"icon\",\"shared\":true,\"dataBase64\":\"$PNG_B64\"}")
 check "普通用户不能上传共享图标" "$CODE" "403"
 
-echo "== 6. 其他 =="
+echo "== 6. 管理员用户管理 =="
+CODE=$(curl -s -o /dev/null -w "%{http_code}" -b $JAR_B "$BASE/api/admin/users")
+check "普通用户不能查看用户列表" "$CODE" "403"
+R=$(curl -s -b $JAR_A "$BASE/api/admin/users")
+check "管理员可查看用户列表" "$(echo $R | grep -o '"username":"alice"')" '"username":"alice"'
+
+ALICE_ID=$(curl -s -b $JAR_A "$BASE/api/auth/me" | grep -o '"id":"[^"]*"' | head -1 | cut -d'"' -f4)
+R=$(curl -s -b $JAR_A -X POST $BASE/api/admin/users -H 'Content-Type: application/json' -d '{"username":"dave","password":"davepass1","role":"user"}')
+check "管理员可创建用户" "$(echo $R | grep -o '"username":"dave"')" '"username":"dave"'
+DAVE_ID=$(echo $R | grep -o '"id":"[^"]*"' | head -1 | cut -d'"' -f4)
+R=$(curl -s -X POST $BASE/api/auth/login -H 'Content-Type: application/json' -d '{"username":"dave","password":"davepass1"}')
+check "新建用户可登录" "$(echo $R | grep -o '"username":"dave"')" '"username":"dave"'
+
+R=$(curl -s -b $JAR_A -X POST $BASE/api/admin/users/update -H 'Content-Type: application/json' -d "{\"id\":\"$DAVE_ID\",\"disabled\":true}")
+check "管理员可禁用用户" "$(echo $R | grep -o '"disabled":true')" '"disabled":true'
+CODE=$(curl -s -o /dev/null -w "%{http_code}" -X POST $BASE/api/auth/login -H 'Content-Type: application/json' -d '{"username":"dave","password":"davepass1"}')
+check "禁用用户无法登录" "$CODE" "401"
+
+R=$(curl -s -b $JAR_A -X POST $BASE/api/admin/users/password -H 'Content-Type: application/json' -d "{\"id\":\"$DAVE_ID\",\"password\":\"newdave12\"}")
+check "管理员可重置密码" "$(echo $R | grep -o '"ok":true')" '"ok":true'
+curl -s -b $JAR_A -X POST $BASE/api/admin/users/update -H 'Content-Type: application/json' -d "{\"id\":\"$DAVE_ID\",\"disabled\":false}" > /dev/null
+R=$(curl -s -X POST $BASE/api/auth/login -H 'Content-Type: application/json' -d '{"username":"dave","password":"newdave12"}')
+check "新密码可登录" "$(echo $R | grep -o '"username":"dave"')" '"username":"dave"'
+
+R=$(curl -s -b $JAR_A -X POST $BASE/api/admin/users/update -H 'Content-Type: application/json' -d "{\"id\":\"$DAVE_ID\",\"role\":\"admin\"}")
+check "管理员可设置角色" "$(echo $R | grep -o '"role":"admin"')" '"role":"admin"'
+CODE=$(curl -s -o /dev/null -w "%{http_code}" -b $JAR_A -X POST $BASE/api/admin/users/update -H 'Content-Type: application/json' -d "{\"id\":\"$ALICE_ID\",\"disabled\":true}")
+check "不能禁用当前登录账号" "$CODE" "400"
+CODE=$(curl -s -o /dev/null -w "%{http_code}" -b $JAR_A -X POST $BASE/api/admin/users/delete -H 'Content-Type: application/json' -d "{\"id\":\"$ALICE_ID\"}")
+check "不能删除当前登录账号" "$CODE" "400"
+
+R=$(curl -s -b $JAR_A -X POST $BASE/api/admin/users/delete -H 'Content-Type: application/json' -d "{\"id\":\"$DAVE_ID\"}")
+check "管理员可删除用户" "$(echo $R | grep -o '"ok":true')" '"ok":true'
+R=$(curl -s -b $JAR_A "$BASE/api/admin/users")
+echo $R | grep -q '"username":"dave"' && bad "删除后用户列表" "仍存在 dave" || ok "删除后用户列表中不再存在"
+
+echo "== 7. 其他 =="
 CODE=$(curl -s -o /dev/null -w "%{http_code}" -b $JAR_A "$BASE/api/favicon?url=http://nonexistent-host-12345.invalid")
 check "favicon 抓取失败返回 404（前端回退字母图标）" "$CODE" "404"
 CODE=$(curl -s -o /dev/null -w "%{http_code}" "$BASE/js/app.js")
