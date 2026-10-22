@@ -74,34 +74,150 @@ function defaultSettings() {
     openInNewTab: true,
     showRecentGroup: false,
     cardSize: 'medium',
+    networkMode: 'public',
   };
 }
 
+const NET_MODE_KEY = 'yiya.netMode';
+
+/** 当前打开模式：public（公网）| intranet（内网） */
+function netMode() {
+  return data?.settings?.networkMode === 'intranet' ? 'intranet' : 'public';
+}
+
+/** 书签实际使用的地址：双地址按当前模式选择；只填一个时始终用它 */
+function bookmarkUrl(b) {
+  const pub = b.publicUrl || '';
+  const lan = b.intranetUrl || '';
+  if (pub && lan) return netMode() === 'intranet' ? lan : pub;
+  return pub || lan;
+}
+
+/** 悬停提示中同时展示公网/内网地址 */
+function bookmarkUrlTitle(b) {
+  return [
+    b.publicUrl ? `公网：${b.publicUrl}` : '',
+    b.intranetUrl ? `内网：${b.intranetUrl}` : '',
+  ].filter(Boolean).join('\n');
+}
+
+function defaultEngines() {
+  return [
+    { id: 'e_bing', name: '必应', urlTemplate: 'https://www.bing.com/search?q=%s', icon: '', isDefault: true, builtin: true, enabled: true, order: 0 },
+    { id: 'e_baidu', name: '百度', urlTemplate: 'https://www.baidu.com/s?wd=%s', icon: '', isDefault: false, builtin: true, enabled: true, order: 1 },
+    { id: 'e_google', name: 'Google', urlTemplate: 'https://www.google.com/search?q=%s', icon: '', isDefault: false, builtin: true, enabled: true, order: 2 },
+  ];
+}
+
+/** 游客（未登录）的本地展示数据：只有共享站点与默认设置/引擎 */
+function guestDoc() {
+  return { version: 1, settings: defaultSettings(), groups: [], bookmarks: [], engines: defaultEngines() };
+}
+
+/** 旧数据只有单个 url：内网地址迁到 intranetUrl，公网地址迁到 publicUrl */
+function normalizeBookmarks(doc) {
+  doc.bookmarks = Array.isArray(doc.bookmarks) ? doc.bookmarks : [];
+  for (const b of doc.bookmarks) {
+    if (typeof b.url === 'string' && b.url) {
+      if (!b.publicUrl && !b.intranetUrl) {
+        if (isInternalUrl(b.url)) b.intranetUrl = b.url;
+        else b.publicUrl = b.url;
+      }
+      delete b.url;
+    }
+    b.publicUrl = b.publicUrl || '';
+    b.intranetUrl = b.intranetUrl || '';
+  }
+}
+
+function normalizeSharedDoc(doc) {
+  doc.groups = Array.isArray(doc.groups) ? doc.groups : [];
+  normalizeBookmarks(doc);
+  return doc;
+}
+
 /** 宽容合并，保证旧版本/导入数据字段完整 */
-function normalizeDoc(doc) {
+function normalizeDoc(doc, ensureDefaultGroup = true) {
+  doc.groups = Array.isArray(doc.groups) ? doc.groups : [];
+  normalizeBookmarks(doc);
+  if (!Array.isArray(doc.engines) || !doc.engines.length) doc.engines = defaultEngines();
   doc.settings = { ...defaultSettings(), ...(doc.settings || {}) };
   doc.settings.background = { ...defaultSettings().background, ...(doc.settings.background || {}) };
   doc.settings.listAutoSwitch = { ...defaultSettings().listAutoSwitch, ...(doc.settings.listAutoSwitch || {}) };
-  if (!doc.groups.some(g => g.id === 'g_default')) {
+  if (ensureDefaultGroup && !doc.groups.some(g => g.id === 'g_default')) {
     doc.groups.unshift({ id: 'g_default', name: '默认分组', order: -1, hidden: false, collapsed: false, isPrivate: false });
   }
   return doc;
 }
 
 /* ================= 全局状态与同步 ================= */
-let currentUser = null;   // { id, username, role }
-let data = null;          // 数据文档
+let currentUser = null;   // { id, username, role }；null 表示游客
+let data = null;          // 当前账号的数据文档（游客时为本地默认文档）
 let baseUpdatedAt = 0;    // 已与服务端一致的 updatedAt
 let dirty = false;        // 有未同步的本地修改
 let syncing = false;
 
-/** 本地数据变更后调用：防抖同步到服务端 */
+let shared = null;        // { doc, canEdit } 共享站点文档（所有人可见）
+let baseSharedUpdatedAt = 0;
+let sharedDirty = false;
+let sharedSyncing = false;
+
+const isAdmin = () => currentUser?.role === 'admin';
+const isSharedGroupId = gid => !!shared && shared.doc.groups.some(g => g.id === gid);
+const isSharedBookmark = id => !!shared && shared.doc.bookmarks.some(b => b.id === id);
+
+/** 本地数据变更后调用：防抖同步到服务端（游客仅本地展示，不落库） */
 function saveData() {
+  if (!currentUser) return;
   data.updatedAt = Date.now();
   dirty = true;
   scheduleSync();
 }
 const scheduleSync = debounce(() => syncNow(), 600);
+
+/** 共享站点变更后调用：仅管理员可写 */
+function saveShared() {
+  if (!isAdmin() || !shared) return;
+  shared.doc.updatedAt = Date.now();
+  sharedDirty = true;
+  scheduleSharedSync();
+}
+const scheduleSharedSync = debounce(() => syncSharedNow(), 600);
+
+async function syncSharedNow() {
+  if (sharedSyncing || !sharedDirty || !isAdmin()) return;
+  sharedSyncing = true;
+  try {
+    const r = await api('/api/shared', { method: 'PUT', body: { doc: shared.doc, baseUpdatedAt: baseSharedUpdatedAt } });
+    baseSharedUpdatedAt = r.updatedAt;
+    sharedDirty = false;
+  } catch (e) {
+    if (e.status === 409 && e.data?.doc) {
+      shared.doc = normalizeSharedDoc(e.data.doc);
+      baseSharedUpdatedAt = e.data.updatedAt;
+      sharedDirty = false;
+      renderAll();
+      toast('共享站点已在其他设备修改，已同步最新内容');
+    } else if (e.status === 403) {
+      sharedDirty = false;
+      toast('无权限修改共享站点');
+    } else if (e.status === 401) {
+      location.reload();
+    } else {
+      toast('共享站点同步失败：' + e.message + '，稍后自动重试');
+      setTimeout(() => { if (sharedDirty) syncSharedNow(); }, 5000);
+    }
+  } finally {
+    sharedSyncing = false;
+  }
+}
+
+async function loadShared() {
+  const r = await api('/api/shared');
+  shared = { doc: normalizeSharedDoc(r.doc), canEdit: !!r.canEdit };
+  baseSharedUpdatedAt = r.updatedAt;
+  sharedDirty = false;
+}
 
 async function syncNow() {
   if (syncing || !dirty) return;
@@ -130,19 +246,28 @@ async function syncNow() {
   }
 }
 
-/** 窗口重新聚焦时拉取最新数据（多端同步） */
+/** 窗口重新聚焦时拉取最新数据（多端同步；共享站点对所有人生效） */
 async function pullLatest() {
-  if (!currentUser) return;
-  if (dirty) { syncNow(); return; }
+  if (dirty) syncNow();
   try {
-    const r = await api('/api/data');
-    if (r.updatedAt > baseUpdatedAt) {
-      data = normalizeDoc(r.doc);
-      baseUpdatedAt = r.updatedAt;
-      renderAll();
+    const s = await api('/api/shared');
+    let changed = false;
+    if (!sharedDirty && s.updatedAt > baseSharedUpdatedAt) {
+      shared = { doc: normalizeSharedDoc(s.doc), canEdit: !!s.canEdit };
+      baseSharedUpdatedAt = s.updatedAt;
+      changed = true;
     }
+    if (currentUser) {
+      const r = await api('/api/data');
+      if (!dirty && r.updatedAt > baseUpdatedAt) {
+        data = normalizeDoc(r.doc);
+        baseUpdatedAt = r.updatedAt;
+        changed = true;
+      }
+    }
+    if (changed) renderAll();
   } catch (e) {
-    if (e.status === 401) location.reload();
+    if (e.status === 401 && currentUser) location.reload();
   }
 }
 
@@ -190,6 +315,7 @@ function confirmModal(title, bodyHtml, okText, onOk, danger = true) {
 let authMode = 'login';
 
 function initAuth() {
+  $('#auth-back').onclick = closeAuth;
   $$('.auth-tab').forEach(t => t.onclick = () => {
     authMode = t.dataset.mode;
     $$('.auth-tab').forEach(x => x.classList.toggle('active', x === t));
@@ -230,14 +356,47 @@ async function submitAuth() {
 
 async function enterApp(user) {
   currentUser = user;
-  const r = await api('/api/data');
+  const [r, s] = await Promise.all([api('/api/data'), api('/api/shared')]);
   data = normalizeDoc(r.doc);
   baseUpdatedAt = r.updatedAt;
   dirty = false;
-  $('#auth-view').classList.add('hidden');
+  shared = { doc: normalizeSharedDoc(s.doc), canEdit: !!s.canEdit };
+  baseSharedUpdatedAt = s.updatedAt;
+  sharedDirty = false;
+  closeAuth();
   $('#app-view').classList.remove('hidden');
   renderAll();
   setTimeout(() => $('#search-input').focus(), 60);
+}
+
+/** 游客模式：不登录也能浏览共享站点 */
+async function enterGuest() {
+  currentUser = null;
+  data = normalizeDoc(guestDoc(), false);
+  try {
+    const m = localStorage.getItem(NET_MODE_KEY);
+    if (m === 'public' || m === 'intranet') data.settings.networkMode = m;
+  } catch { /* 隐私模式下不可用，忽略 */ }
+  baseUpdatedAt = 0;
+  dirty = false;
+  await loadShared();
+  closeAuth();
+  $('#app-view').classList.remove('hidden');
+  renderAll();
+  setTimeout(() => $('#search-input').focus(), 60);
+}
+
+function openAuth() {
+  $('#app-view').classList.add('hidden');
+  $('#auth-view').classList.remove('hidden');
+  $('#auth-back').classList.toggle('hidden', !!currentUser);
+  authError('');
+  setTimeout(() => $('#auth-username').focus(), 60);
+}
+
+function closeAuth() {
+  $('#auth-view').classList.add('hidden');
+  $('#app-view').classList.remove('hidden');
 }
 
 async function logout() {
@@ -276,6 +435,15 @@ function applyCardSize() {
   document.documentElement.style.setProperty('--icon-size', c.i + 'px');
 }
 
+function setNetMode(mode) {
+  if (mode !== 'public' && mode !== 'intranet') return;
+  data.settings.networkMode = mode;
+  if (currentUser) saveData();
+  else { try { localStorage.setItem(NET_MODE_KEY, mode); } catch { /* 忽略 */ } }
+  renderHeader();
+  renderGroups();
+}
+
 /* ================= 渲染：整体 ================= */
 function renderAll() {
   applyTheme(); applyBackground(); applyCardSize();
@@ -287,14 +455,19 @@ function currentEngine() {
   return data.engines.find(e => e.isDefault && e.enabled) || data.engines.find(e => e.enabled) || data.engines[0];
 }
 
-function letterIconHtml(name, url, small = false, ver = '') {
+function letterIconHtml(name, url, small = false, ver = '', icon = '') {
   const hue = hashHue(name);
-  const fav = url ? faviconFor(url, ver) : null;
+  const fav = icon || (url ? faviconFor(url, ver) : null);
   return `<span class="letter-icon${small ? ' small' : ''}" style="background:hsl(${hue},55%,48%)">
     <span>${esc([...name][0] || '?')}</span>
     ${fav ? `<img src="${esc(fav)}" onerror="this.remove()" alt="">` : ''}
     ${url && isInternalUrl(url) ? '<span class="badge-intranet">内网</span>' : ''}
   </span>`;
+}
+
+/** 书签图标：优先自定义图标，其次自动 favicon */
+function iconHtml(b, small = false) {
+  return letterIconHtml(b.name, bookmarkUrl(b), small, b.iconVer || '', b.icon || '');
 }
 
 function renderHeader() {
@@ -303,7 +476,15 @@ function renderHeader() {
   $('#engine-name').textContent = e.name;
   $('#view-toggle').innerHTML = data.settings.viewMode === 'grid' ? I.list : I.grid;
   $('#view-toggle').title = data.settings.viewMode === 'grid' ? '切换为列表视图' : '切换为网格视图';
-  $('#user-btn').textContent = currentUser.username[0].toUpperCase();
+  const mode = netMode();
+  $$('#net-mode-toggle button').forEach(btn => btn.classList.toggle('active', btn.dataset.mode === mode));
+  $('#net-mode-toggle').title = mode === 'intranet'
+    ? '当前内网模式：同时配置两种地址时打开内网地址'
+    : '当前公网模式：同时配置两种地址时打开公网地址';
+  $('#add-bookmark-btn').classList.toggle('hidden', !currentUser);
+  $('#settings-btn').classList.toggle('hidden', !currentUser);
+  $('#user-btn').textContent = currentUser ? currentUser.username[0].toUpperCase() : '登录';
+  $('#user-btn').classList.toggle('guest', !currentUser);
 }
 
 /* ================= 自动切换（F6 核心规则） ================= */
@@ -316,119 +497,172 @@ function isAutoGrid(groupBookmarks) {
 }
 
 /* ================= 渲染：分组与书签 ================= */
+function bookmarksOf(src) {
+  return src === 'shared' ? (shared?.doc.bookmarks || []) : data.bookmarks;
+}
+
 function groupBookmarks(gid) {
-  return data.bookmarks.filter(b => b.groupId === gid).sort((a, b) => a.order - b.order);
+  const src = isSharedGroupId(gid) ? 'shared' : 'private';
+  return bookmarksOf(src).filter(b => b.groupId === gid).sort((a, b) => a.order - b.order);
+}
+
+/** 共享分组在前、私有分组在后 */
+function allGroups() {
+  const out = [];
+  if (shared) {
+    [...shared.doc.groups].sort((a, b) => a.order - b.order)
+      .forEach(g => out.push({ g, src: 'shared' }));
+  }
+  [...data.groups].sort((a, b) => a.order - b.order)
+    .forEach(g => out.push({ g, src: 'private' }));
+  return out;
+}
+
+function allBookmarks() {
+  return [...(shared?.doc.bookmarks || []), ...(data?.bookmarks || [])];
 }
 
 function renderGroups() {
   const box = $('#groups-container');
-  const groups = [...data.groups].sort((a, b) => a.order - b.order);
+  const groups = allGroups().filter(({ g, src }) => {
+    // 空的共享分组只对管理员展示（方便直接添加），普通用户/游客无需看到空分组
+    if (src === 'shared' && !isAdmin() && groupBookmarks(g.id).length === 0) return false;
+    return true;
+  });
   box.innerHTML = '';
-  groups.forEach(g => box.appendChild(groupEl(g)));
+  if (!groups.length) {
+    box.innerHTML = `<div class="guest-empty">
+      <p>${currentUser ? '还没有分组，点击右上角 ＋ 添加网址' : '暂无共享站点'}</p>
+      ${currentUser ? '' : '<button class="btn" id="guest-login">登录 / 注册，管理我的收藏</button>'}
+    </div>`;
+    $('#guest-login')?.addEventListener('click', openAuth);
+    return;
+  }
+  groups.forEach(({ g, src }) => box.appendChild(groupEl(g, src)));
 }
 
-function groupEl(g) {
+function groupEl(g, src) {
+  const isShared = src === 'shared';
+  const editable = isShared ? isAdmin() : !!currentUser;
   const bms = groupBookmarks(g.id);
   const autoGrid = isAutoGrid(bms);
   const mode = data.settings.viewMode === 'list' && !autoGrid ? 'list' : 'grid';
   const section = document.createElement('section');
   section.className = 'group-section';
   section.dataset.groupId = g.id;
+  section.dataset.src = src;
 
   const header = document.createElement('div');
   header.className = 'group-header';
   header.innerHTML = `
-    <span class="drag-handle" draggable="true" title="拖拽调整分组顺序">${I.grip}</span>
+    ${editable ? `<span class="drag-handle" draggable="true" title="拖拽调整分组顺序">${I.grip}</span>` : ''}
     <span class="group-name">${esc(g.name)}</span>
     <span class="group-count">${bms.length}</span>
+    ${isShared ? '<span class="badge-shared">共享</span>' : ''}
     ${autoGrid ? '<span class="badge-auto">已自动切换为网格</span>' : ''}
-    ${g.hidden ? '<span class="badge-hidden">已隐藏</span>' : ''}
-    <button class="gh-btn" data-act="add" title="向该分组添加网址">${I.plus}</button>
-    <button class="gh-btn always" data-act="hide" title="${g.hidden ? '显示该分组网址' : '隐藏该分组网址'}">${g.hidden ? I.eyeOff : I.eye}</button>
-    <button class="gh-btn always" data-act="collapse" title="${g.collapsed ? '展开' : '折叠'}" style="${g.collapsed ? 'transform:rotate(-90deg)' : ''}">${I.chevron}</button>
-    <span class="group-more-wrap">
+    ${!isShared && g.hidden ? '<span class="badge-hidden">已隐藏</span>' : ''}
+    ${editable ? `<button class="gh-btn" data-act="add" title="向该分组添加网址">${I.plus}</button>` : ''}
+    ${isShared ? '' : `<button class="gh-btn always" data-act="hide" title="${g.hidden ? '显示该分组网址' : '隐藏该分组网址'}">${g.hidden ? I.eyeOff : I.eye}</button>
+    <button class="gh-btn always" data-act="collapse" title="${g.collapsed ? '展开' : '折叠'}" style="${g.collapsed ? 'transform:rotate(-90deg)' : ''}">${I.chevron}</button>`}
+    ${editable ? `<span class="group-more-wrap">
       <button class="gh-btn" data-act="more" title="分组操作">${I.more}</button>
-    </span>`;
-  header.querySelector('[data-act="add"]').onclick = () => bookmarkModal(null, g.id);
-  header.querySelector('[data-act="hide"]').onclick = () => { g.hidden = !g.hidden; saveData(); renderGroups(); };
-  header.querySelector('[data-act="collapse"]').onclick = () => { g.collapsed = !g.collapsed; saveData(); renderGroups(); };
-  header.querySelector('[data-act="more"]').onclick = ev => { ev.stopPropagation(); openGroupMenu(ev.currentTarget.parentElement, g); };
+    </span>` : ''}`;
+  header.querySelector('[data-act="add"]')?.addEventListener('click', () => bookmarkModal(null, g.id, src));
+  header.querySelector('[data-act="hide"]')?.addEventListener('click', () => { g.hidden = !g.hidden; saveData(); renderGroups(); });
+  header.querySelector('[data-act="collapse"]')?.addEventListener('click', () => { g.collapsed = !g.collapsed; saveData(); renderGroups(); });
+  header.querySelector('[data-act="more"]')?.addEventListener('click', ev => { ev.stopPropagation(); openGroupMenu(ev.currentTarget.parentElement, g, src); });
   section.appendChild(header);
 
   const body = document.createElement('div');
-  if (g.hidden || g.collapsed) {
+  if (!isShared && (g.hidden || g.collapsed)) {
     body.style.display = 'none';
   } else if (bms.length === 0) {
-    body.innerHTML = '<div class="bm-body-empty">分组为空，点击上方 ＋ 添加网址</div>';
+    body.innerHTML = `<div class="bm-body-empty">${editable ? '分组为空，点击上方 ＋ 添加网址' : '该分组暂无网站'}</div>`;
   } else {
     body.className = mode === 'grid' ? 'bm-grid' : 'bm-list';
-    bms.forEach(b => body.appendChild(bookmarkEl(b, mode)));
+    bms.forEach(b => body.appendChild(bookmarkEl(b, mode, src)));
   }
   body.dataset.body = g.id;
+  body.dataset.src = src;
   section.appendChild(body);
   return section;
 }
 
-function bookmarkEl(b, mode) {
+function bookmarkEl(b, mode, src) {
+  const editable = src === 'shared' ? isAdmin() : !!currentUser;
   const el = document.createElement('div');
   el.className = mode === 'grid' ? 'bm-card' : 'bm-row';
-  el.draggable = true;
+  el.draggable = editable;
   el.dataset.bmid = b.id;
-  const desc = b.description || b.url;
+  el.dataset.src = src;
+  const desc = b.description || bookmarkUrl(b);
   el.innerHTML = `
-    ${letterIconHtml(b.name, b.url, false, b.iconVer || '')}
+    ${iconHtml(b)}
     <span class="bm-name">${esc(b.name)}</span>
     ${mode === 'list' ? `<span class="bm-desc">${esc(desc)}</span>` : ''}
-    <span class="bm-actions">
+    ${editable ? `<span class="bm-actions">
       <button class="bm-act" data-act="edit" title="编辑">${I.edit}</button>
       <button class="bm-act" data-act="del" title="删除">${I.trash}</button>
-    </span>`;
-  el.title = b.url;
-  el.querySelector('[data-act="edit"]').onclick = ev => { ev.stopPropagation(); bookmarkModal(b); };
-  el.querySelector('[data-act="del"]').onclick = ev => { ev.stopPropagation(); deleteBookmark(b.id); };
+    </span>` : ''}`;
+  el.title = bookmarkUrlTitle(b) || bookmarkUrl(b);
+  el.querySelector('[data-act="edit"]')?.addEventListener('click', ev => { ev.stopPropagation(); bookmarkModal(b, null, src); });
+  el.querySelector('[data-act="del"]')?.addEventListener('click', ev => { ev.stopPropagation(); deleteBookmark(b.id); });
   el.onclick = () => openBookmark(b);
   return el;
 }
 
 function openBookmark(b) {
-  b.visitCount = (b.visitCount || 0) + 1;
-  b.lastVisitedAt = Date.now();
-  saveData();
-  if (data.settings.openInNewTab) window.open(b.url, '_blank'); else location.href = b.url;
+  // 共享站点不记录个人访问统计，避免所有访客共同改写共享文档
+  if (!isSharedBookmark(b.id)) {
+    b.visitCount = (b.visitCount || 0) + 1;
+    b.lastVisitedAt = Date.now();
+    saveData();
+  }
+  const url = bookmarkUrl(b);
+  if (!url) return;
+  if (data.settings.openInNewTab) window.open(url, '_blank'); else location.href = url;
 }
 
 function deleteBookmark(id) {
-  const idx = data.bookmarks.findIndex(b => b.id === id);
+  const src = isSharedBookmark(id) ? 'shared' : 'private';
+  const doc = src === 'shared' ? shared.doc : data;
+  const idx = doc.bookmarks.findIndex(b => b.id === id);
   if (idx < 0) return;
-  const [removed] = data.bookmarks.splice(idx, 1);
-  saveData(); renderGroups();
+  const [removed] = doc.bookmarks.splice(idx, 1);
+  const persist = () => (src === 'shared' ? saveShared() : saveData());
+  persist(); renderGroups();
   toast(`已删除「${removed.name}」`, {
     actionText: '撤销',
-    onAction: () => { data.bookmarks.splice(idx, 0, removed); saveData(); renderGroups(); },
+    onAction: () => { doc.bookmarks.splice(idx, 0, removed); persist(); renderGroups(); },
   });
 }
 
 /* ---------- 分组更多菜单 ---------- */
-function openGroupMenu(wrapEl, g) {
+function openGroupMenu(wrapEl, g, src = 'private') {
+  const isShared = src === 'shared';
   closeAllDropdowns();
   const menu = document.createElement('div');
   menu.className = 'dropdown';
   menu.style.cssText = 'position:absolute;right:0;top:calc(100% + 4px);';
   menu.innerHTML = `
     <div class="dd-item" data-a="rename">重命名分组</div>
-    <div class="dd-item" data-a="addgroup">新建分组</div>
-    ${g.id !== 'g_default' ? '<div class="dd-item danger" data-a="del">删除分组</div>' : ''}`;
-  menu.querySelector('[data-a="rename"]').onclick = () => { groupModal(g); };
-  menu.querySelector('[data-a="addgroup"]').onclick = () => { groupModal(null); };
-  menu.querySelector('[data-a="del"]')?.addEventListener('click', () => deleteGroupFlow(g));
+    <div class="dd-item" data-a="addgroup">新建${isShared ? '共享' : ''}分组</div>
+    ${isShared || g.id !== 'g_default' ? '<div class="dd-item danger" data-a="del">删除分组</div>' : ''}`;
+  menu.querySelector('[data-a="rename"]').onclick = () => { groupModal(g, src); };
+  menu.querySelector('[data-a="addgroup"]').onclick = () => { groupModal(null, src); };
+  menu.querySelector('[data-a="del"]')?.addEventListener('click', () => deleteGroupFlow(g, src));
   wrapEl.appendChild(menu);
   activeDropdowns.push(menu);
 }
 
-function groupModal(g) {
+function groupModal(g, src = 'private') {
+  const isShared = src === 'shared';
+  if (isShared ? !isAdmin() : !currentUser) return;
+  const doc = isShared ? shared.doc : data;
   const { close } = openModal(`
-    <h3>${g ? '重命名分组' : '新建分组'}</h3>
+    <h3>${g ? '重命名' : '新建'}${isShared ? '共享' : ''}分组</h3>
     <div class="form-row"><label>分组名称</label><input type="text" id="gm-name" maxlength="20" value="${g ? esc(g.name) : ''}" placeholder="如：工作、娱乐、内网系统"></div>
+    ${isShared ? '<p class="hint-text">共享分组对所有访客可见（含未登录用户）。</p>' : ''}
     <div class="form-actions">
       <button class="btn ghost" data-x="cancel">取消</button>
       <button class="btn" data-x="ok">${g ? '保存' : '创建'}</button>
@@ -439,25 +673,40 @@ function groupModal(g) {
     const name = input.value.trim();
     if (!name) return input.focus();
     if (g) { g.name = name; }
-    else { data.groups.push({ id: uid('g'), name, order: Math.max(0, ...data.groups.map(x => x.order)) + 1, hidden: false, collapsed: false, isPrivate: false }); }
-    saveData(); renderGroups(); close();
-    toast(g ? '分组已重命名' : `已创建分组「${name}」`);
+    else {
+      doc.groups.push({
+        id: uid(isShared ? 'sg' : 'g'), name,
+        order: Math.max(-1, ...doc.groups.map(x => x.order)) + 1,
+        hidden: false, collapsed: false, isPrivate: false,
+      });
+    }
+    if (isShared) saveShared(); else saveData();
+    renderGroups(); close();
+    toast(g ? '分组已重命名' : `已创建${isShared ? '共享' : ''}分组「${name}」`);
   };
   $('[data-x="ok"]').onclick = ok;
   input.addEventListener('keydown', e => { if (e.key === 'Enter') ok(); });
 }
 
-function deleteGroupFlow(g) {
+function deleteGroupFlow(g, src = 'private') {
+  const isShared = src === 'shared';
+  const doc = isShared ? shared.doc : data;
+  const persist = () => (isShared ? saveShared() : saveData());
   const count = groupBookmarks(g.id).length;
-  if (count === 0) {
-    data.groups = data.groups.filter(x => x.id !== g.id);
-    saveData(); renderGroups(); toast(`已删除分组「${g.name}」`);
+  const others = doc.groups.filter(x => x.id !== g.id);
+  const fallback = isShared ? others[0] : (others.find(x => x.id === 'g_default') || others[0]);
+
+  if (count === 0 || !fallback) {
+    doc.groups = doc.groups.filter(x => x.id !== g.id);
+    if (!fallback) doc.bookmarks = doc.bookmarks.filter(b => b.groupId !== g.id);
+    persist(); renderGroups();
+    toast(`已删除分组「${g.name}」${fallback ? '' : '及组内网址'}`);
     return;
   }
   const { close } = openModal(`
     <h3>删除分组「${esc(g.name)}」</h3>
     <p style="font-size:13px;color:var(--text-dim);margin-bottom:14px">该分组下有 ${count} 个网址，请选择处理方式：</p>
-    <label class="radio-line"><input type="radio" name="dg" value="move" checked> 网址移入「默认分组」</label>
+    <label class="radio-line"><input type="radio" name="dg" value="move" checked> 网址移入「${esc(fallback.name)}」</label>
     <label class="radio-line"><input type="radio" name="dg" value="cascade"> 同时删除组内全部网址</label>
     <div class="form-actions">
       <button class="btn ghost" data-x="cancel">取消</button>
@@ -466,71 +715,155 @@ function deleteGroupFlow(g) {
   $('[data-x="cancel"]').onclick = close;
   $('[data-x="ok"]').onclick = () => {
     const mode = $('input[name="dg"]:checked').value;
-    if (mode === 'move') data.bookmarks.forEach(b => { if (b.groupId === g.id) b.groupId = 'g_default'; });
-    else data.bookmarks = data.bookmarks.filter(b => b.groupId !== g.id);
-    data.groups = data.groups.filter(x => x.id !== g.id);
-    saveData(); renderGroups(); close(); toast(`已删除分组「${g.name}」`);
+    if (mode === 'move') doc.bookmarks.forEach(b => { if (b.groupId === g.id) b.groupId = fallback.id; });
+    else doc.bookmarks = doc.bookmarks.filter(b => b.groupId !== g.id);
+    doc.groups = doc.groups.filter(x => x.id !== g.id);
+    persist(); renderGroups(); close(); toast(`已删除分组「${g.name}」`);
   };
 }
 
 /* ---------- 添加 / 编辑网址弹窗 ---------- */
-function bookmarkModal(b, presetGroupId) {
+function bookmarkModal(b, presetGroupId, presetSrc) {
   const isEdit = !!b;
-  const groups = [...data.groups].sort((a, c) => a.order - c.order);
+  const src = presetSrc || (isEdit ? (isSharedBookmark(b.id) ? 'shared' : 'private') : (isSharedGroupId(presetGroupId) ? 'shared' : 'private'));
+  if (src === 'shared' ? !isAdmin() : !currentUser) return;
+  const isShared = src === 'shared';
+  const doc = isShared ? shared.doc : data;
+  const persist = () => (isShared ? saveShared() : saveData());
+  const groups = [...doc.groups].sort((a, c) => a.order - c.order);
+  if (!groups.length) {
+    toast(isShared ? '请先在设置中新建共享分组' : '请先新建分组');
+    return;
+  }
+  const groupId = isEdit ? b.groupId : (presetGroupId || groups[0].id);
   const { close } = openModal(`
-    <h3>${isEdit ? '编辑网址' : '添加网址'}</h3>
+    <h3>${isEdit ? '编辑' : '添加'}${isShared ? '共享' : ''}网址</h3>
     <div class="form-row"><label>名称 *</label><input type="text" id="bm-name" maxlength="30" value="${isEdit ? esc(b.name) : ''}" placeholder="如：GitHub"></div>
-    <div class="form-row"><label>URL *（支持内网地址，未填协议自动补全）</label><input type="text" id="bm-url" value="${isEdit ? esc(b.url) : ''}" placeholder="如：https://github.com 或 192.168.1.1:8080"></div>
+    <div class="form-row"><label>公网地址</label><input type="text" id="bm-url" value="${isEdit ? esc(b.publicUrl || '') : ''}" placeholder="如：https://github.com"></div>
+    <div class="form-row"><label>内网地址</label><input type="text" id="bm-intranet-url" value="${isEdit ? esc(b.intranetUrl || '') : ''}" placeholder="如：http://192.168.1.1:8080 或 http://nas.local"></div>
+    <p class="hint-text" style="margin:-4px 0 13px">公网 / 内网地址至少填写一个。两者都填时按顶部「公网 / 内网」模式打开，只填一个时始终打开该地址。</p>
     <div class="form-row"><label>所属分组</label>
-      <select id="bm-group">${groups.map(g => `<option value="${g.id}" ${(isEdit ? b.groupId : presetGroupId) === g.id ? 'selected' : ''}>${esc(g.name)}</option>`).join('')}</select>
+      <select id="bm-group">${groups.map(g => `<option value="${g.id}" ${groupId === g.id ? 'selected' : ''}>${esc(g.name)}</option>`).join('')}</select>
     </div>
     <div class="form-row"><label>描述 / 备注（列表模式下展示）</label><input type="text" id="bm-desc" maxlength="60" value="${isEdit ? esc(b.description || '') : ''}"></div>
-    ${isEdit ? '<div class="form-row"><label>图标</label><span style="display:flex;align-items:center;gap:10px"><button class="btn ghost" id="bm-refresh-icon" type="button">重新抓取图标</button><span class="hint-text">抓取失败时使用首字母彩色图标</span></span></div>' : '<p class="hint-text">图标由服务器自动抓取 favicon；抓取失败时使用首字母彩色图标。</p>'}
+    <div class="form-row"><label>图标（留空自动抓取网站 favicon）</label>
+      <div class="icon-pick">
+        <span id="bm-icon-preview" class="icon-pick-preview"></span>
+        <div class="icon-pick-body">
+          <input type="text" id="bm-icon-url" placeholder="自定义图标 URL，或点击下方上传图片" value="${isEdit ? esc(b.icon || '') : ''}">
+          <div class="icon-pick-btns">
+            <button class="btn ghost mini" id="bm-icon-upload" type="button">上传图片</button>
+            <button class="btn ghost mini" id="bm-icon-auto" type="button">使用自动图标</button>
+          </div>
+        </div>
+      </div>
+    </div>
+    <input type="file" id="bm-icon-file" accept="image/png,image/jpeg,image/webp,image/gif" class="hidden">
+    ${isShared ? '<p class="hint-text">共享网址对所有访客可见，未登录也可使用。</p>' : ''}
     <div class="form-actions">
       <button class="btn ghost" data-x="cancel">取消</button>
       <button class="btn" data-x="ok">${isEdit ? '保存' : '添加'}</button>
     </div>`);
   $('#bm-name').focus();
   $('[data-x="cancel"]').onclick = close;
-  // 编辑模式：手动重新抓取图标（强制刷新服务端缓存，并用 iconVer 绕过浏览器缓存）
-  $('#bm-refresh-icon')?.addEventListener('click', async () => {
-    const target = normalizeUrl($('#bm-url').value) || b.url;
-    const btn = $('#bm-refresh-icon');
+
+  const formPrimaryUrl = () => {
+    const pub = normalizeUrl($('#bm-url').value);
+    const lan = normalizeUrl($('#bm-intranet-url').value);
+    return netMode() === 'intranet' ? (lan || pub) : (pub || lan);
+  };
+
+  const updatePreview = () => {
+    const name = $('#bm-name').value.trim() || '?';
+    const url = formPrimaryUrl() || '';
+    const icon = $('#bm-icon-url').value.trim();
+    $('#bm-icon-preview').innerHTML = letterIconHtml(name, url, false, isEdit ? (b.iconVer || '') : '', icon);
+  };
+  $('#bm-name').addEventListener('input', updatePreview);
+  $('#bm-url').addEventListener('input', updatePreview);
+  $('#bm-intranet-url').addEventListener('input', updatePreview);
+  $('#bm-icon-url').addEventListener('input', updatePreview);
+  updatePreview();
+
+  // 上传自定义图标（共享网址的图标存入公开目录）
+  $('#bm-icon-upload').addEventListener('click', () => $('#bm-icon-file').click());
+  $('#bm-icon-file').addEventListener('change', e => {
+    const file = e.target.files[0];
+    e.target.value = '';
+    if (!file) return;
+    if (file.size > 8 * 1024 * 1024) { toast('图片超过 8MB，请压缩后再试'); return; }
+    const reader = new FileReader();
+    reader.onload = async () => {
+      try {
+        const r = await api('/api/upload', {
+          method: 'POST',
+          body: { kind: 'icon', filename: file.name, dataBase64: reader.result, shared: isShared },
+        });
+        $('#bm-icon-url').value = r.path;
+        updatePreview();
+        toast('图标已上传，保存后生效');
+      } catch (err) { toast('上传失败：' + err.message); }
+    };
+    reader.readAsDataURL(file);
+  });
+
+  // 清空自定义图标并强制刷新服务端 favicon 缓存
+  $('#bm-icon-auto').addEventListener('click', async () => {
+    $('#bm-icon-url').value = '';
+    const url = formPrimaryUrl();
+    if (!url) { updatePreview(); return; }
+    const btn = $('#bm-icon-auto');
     btn.disabled = true;
     btn.textContent = '抓取中…';
     try {
-      await api('/api/favicon?url=' + encodeURIComponent(target) + '&refresh=1');
-      b.iconVer = Date.now();
-      b.updatedAt = Date.now();
-      saveData(); renderGroups(); toast('图标已刷新');
+      await api('/api/favicon?url=' + encodeURIComponent(url) + '&refresh=1');
+      if (isEdit) b.iconVer = Date.now();
+      toast('已切换为自动图标，保存后生效');
     } catch {
       toast('仍未抓取到图标，将使用字母图标');
     } finally {
       btn.disabled = false;
-      btn.textContent = '重新抓取图标';
+      btn.textContent = '使用自动图标';
+      updatePreview();
     }
   });
+
   const ok = () => {
     const name = $('#bm-name').value.trim();
-    const url = normalizeUrl($('#bm-url').value);
-    const groupId = $('#bm-group').value;
+    const publicUrl = normalizeUrl($('#bm-url').value);
+    const intranetUrl = normalizeUrl($('#bm-intranet-url').value);
+    const group = $('#bm-group').value;
     const description = $('#bm-desc').value.trim();
+    const icon = $('#bm-icon-url').value.trim();
     if (!name) { $('#bm-name').focus(); return; }
-    if (!url) { toast('URL 格式不正确'); $('#bm-url').focus(); return; }
-    if (!isEdit && data.bookmarks.some(x => x.url === url)) {
-      confirmModal('网址已存在', `「${esc(url)}」已在收藏中，确定要重复添加吗？`, '仍然添加', () => doAdd(), false);
+    if ($('#bm-url').value.trim() && !publicUrl) { toast('公网地址格式不正确'); $('#bm-url').focus(); return; }
+    if ($('#bm-intranet-url').value.trim() && !intranetUrl) { toast('内网地址格式不正确'); $('#bm-intranet-url').focus(); return; }
+    if (!publicUrl && !intranetUrl) {
+      toast('请至少填写公网地址或内网地址');
+      $('#bm-url').focus();
+      return;
+    }
+    const dup = !isEdit && [publicUrl, intranetUrl].find(u =>
+      u && doc.bookmarks.some(x => u === x.publicUrl || u === x.intranetUrl));
+    if (dup) {
+      confirmModal('地址已存在', `「${esc(dup)}」已在收藏中，确定要重复添加吗？`, '仍然添加', () => doAdd(), false);
       return;
     }
     doAdd();
     function doAdd() {
-      if (isEdit) Object.assign(b, { name, url, groupId, description, updatedAt: Date.now() });
-      else data.bookmarks.push({ id: uid('b'), groupId, name, url, icon: '', description, order: Math.max(0, ...data.bookmarks.filter(x => x.groupId === groupId).map(x => x.order)) + 1, visitCount: 0, createdAt: Date.now(), updatedAt: Date.now() });
-      saveData(); renderGroups(); close();
+      if (isEdit) Object.assign(b, { name, publicUrl, intranetUrl, groupId: group, description, icon, updatedAt: Date.now() });
+      else doc.bookmarks.push({
+        id: uid(isShared ? 'sb' : 'b'), groupId: group, name, publicUrl, intranetUrl, icon, description,
+        order: Math.max(-1, ...doc.bookmarks.filter(x => x.groupId === group).map(x => x.order)) + 1,
+        visitCount: 0, createdAt: Date.now(), updatedAt: Date.now(),
+      });
+      persist(); renderGroups(); close();
       toast(isEdit ? '已保存修改' : `已添加「${name}」`);
     }
   };
   $('[data-x="ok"]').onclick = ok;
   $('#bm-url').addEventListener('keydown', e => { if (e.key === 'Enter') ok(); });
+  $('#bm-intranet-url').addEventListener('keydown', e => { if (e.key === 'Enter') ok(); });
 }
 
 /* ================= 搜索 ================= */
@@ -579,12 +912,13 @@ function renderSearchDropdown() {
   searchSel = -1;
   if (!q) { dd.classList.add('hidden'); return; }
   const ql = q.toLowerCase();
-  const matched = data.bookmarks
-    .filter(b => b.name.toLowerCase().includes(ql) || b.url.toLowerCase().includes(ql) || (b.description || '').toLowerCase().includes(ql))
+  const matched = allBookmarks()
+    .filter(b => [b.name, b.publicUrl, b.intranetUrl, b.description]
+      .some(v => (v || '').toLowerCase().includes(ql)))
     .slice(0, 6);
   let html = matched.map((b, i) => `
     <div class="dd-item" data-type="bm" data-i="${i}">
-      ${letterIconHtml(b.name, b.url, true, b.iconVer || '')}<span>${esc(b.name)}</span><span class="bm-url">${esc(b.url)}</span>
+      ${iconHtml(b, true)}<span>${esc(b.name)}</span><span class="bm-url">${esc(bookmarkUrl(b))}</span>
     </div>`).join('');
   html += `<div class="dd-item" data-type="engine"><span>使用 <b>${esc(currentEngine().name)}</b> 搜索“${esc(q)}”</span><span class="dd-tag">回车</span></div>`;
   dd.innerHTML = html;
@@ -605,7 +939,7 @@ function toggleEngineDropdown() {
     .filter(e => e.enabled)
     .sort((a, b) => a.order - b.order)
     .map(e => `<div class="dd-item" data-id="${e.id}">${letterIconHtml(e.name, null, true)}<span>${esc(e.name)}</span>${e.id === cur.id ? '<span class="dd-check">✓</span>' : ''}</div>`)
-    .join('') + `<div class="dd-item" data-manage="1"><span style="color:var(--text-dim)">管理搜索引擎…</span></div>`;
+    .join('') + (currentUser ? `<div class="dd-item" data-manage="1"><span style="color:var(--text-dim)">管理搜索引擎…</span></div>` : '');
   $$('.dd-item', dd).forEach(it => it.onclick = () => {
     if (it.dataset.manage) { closeAllDropdowns(); openSettings('engines'); return; }
     const e = data.engines.find(x => x.id === it.dataset.id);
@@ -635,13 +969,17 @@ function initDnd() {
     const bmEl = e.target.closest('[data-bmid]');
     const handle = e.target.closest('.drag-handle');
     if (bmEl) {
-      dragCtx = { type: 'bookmark', id: bmEl.dataset.bmid };
+      const src = bmEl.dataset.src || 'private';
+      if (src === 'shared' ? !isAdmin() : !currentUser) return;
+      dragCtx = { type: 'bookmark', id: bmEl.dataset.bmid, src };
       bmEl.classList.add('dragging');
       e.dataTransfer.effectAllowed = 'move';
       e.dataTransfer.setData('text/plain', '');
     } else if (handle) {
       const section = handle.closest('.group-section');
-      dragCtx = { type: 'group', id: section.dataset.groupId };
+      const src = section?.dataset.src || 'private';
+      if (!section || (src === 'shared' ? !isAdmin() : !currentUser)) return;
+      dragCtx = { type: 'group', id: section.dataset.groupId, src };
       section.classList.add('dragging');
       e.dataTransfer.effectAllowed = 'move';
       e.dataTransfer.setData('text/plain', '');
@@ -659,7 +997,7 @@ function initDnd() {
     $$('.drag-over-before, .drag-over-after', box).forEach(el => el.classList.remove('drag-over-before', 'drag-over-after'));
     if (dragCtx.type === 'bookmark') {
       const over = e.target.closest('[data-bmid]');
-      if (over && over.dataset.bmid !== dragCtx.id) {
+      if (over && over.dataset.bmid !== dragCtx.id && (over.dataset.src || 'private') === dragCtx.src) {
         const r = over.getBoundingClientRect();
         const grid = over.classList.contains('bm-card');
         const before = grid ? (e.clientX - r.left) < r.width / 2 : (e.clientY - r.top) < r.height / 2;
@@ -668,7 +1006,7 @@ function initDnd() {
       }
     } else if (dragCtx.type === 'group') {
       const section = e.target.closest('.group-section');
-      if (section && section.dataset.groupId !== dragCtx.id) {
+      if (section && section.dataset.groupId !== dragCtx.id && (section.dataset.src || 'private') === dragCtx.src) {
         const r = section.getBoundingClientRect();
         const before = (e.clientY - r.top) < r.height / 2;
         section.classList.add(before ? 'drag-over-before' : 'drag-over-after');
@@ -680,31 +1018,38 @@ function initDnd() {
   box.addEventListener('drop', e => {
     if (!dragCtx) return;
     e.preventDefault();
+    const doc = dragCtx.src === 'shared' ? shared.doc : data;
+    let moved = false;
     if (dragCtx.type === 'bookmark') {
-      const bm = data.bookmarks.find(b => b.id === dragCtx.id);
+      const bm = doc.bookmarks.find(b => b.id === dragCtx.id);
+      if (!bm) return;
       const over = e.target.closest('[data-bmid]');
       const body = e.target.closest('[data-body]');
-      if (!bm) return;
-      if (over && over.dataset.bmid !== bm.id) {
-        const target = data.bookmarks.find(b => b.id === over.dataset.bmid);
+      if (over && over.dataset.bmid !== bm.id && (over.dataset.src || 'private') === dragCtx.src) {
+        const target = doc.bookmarks.find(b => b.id === over.dataset.bmid);
         bm.groupId = target.groupId;
         reorderAfterMove(bm, target, over.dataset.dropPos === 'after');
-      } else if (body) {
+        moved = true;
+      } else if (body && (body.dataset.src || 'private') === dragCtx.src) {
         bm.groupId = body.dataset.body;
         reorderAfterMove(bm, null, true);
+        moved = true;
       }
-      bm.updatedAt = Date.now();
+      if (moved) bm.updatedAt = Date.now();
     } else if (dragCtx.type === 'group') {
       const section = e.target.closest('.group-section');
-      if (!section || section.dataset.groupId === dragCtx.id) return;
-      const list = [...data.groups].sort((a, b) => a.order - b.order);
-      const moved = list.find(g => g.id === dragCtx.id);
+      if (!section || section.dataset.groupId === dragCtx.id || (section.dataset.src || 'private') !== dragCtx.src) return;
+      const list = [...doc.groups].sort((a, b) => a.order - b.order);
+      const movedGroup = list.find(g => g.id === dragCtx.id);
       const target = list.find(g => g.id === section.dataset.groupId);
-      list.splice(list.indexOf(moved), 1);
-      list.splice(list.indexOf(target) + (section.dataset.dropPos === 'after' ? 1 : 0), 0, moved);
+      list.splice(list.indexOf(movedGroup), 1);
+      list.splice(list.indexOf(target) + (section.dataset.dropPos === 'after' ? 1 : 0), 0, movedGroup);
       list.forEach((g, i) => g.order = i);
+      moved = true;
     }
-    saveData(); renderGroups();
+    if (!moved) return;
+    if (dragCtx.src === 'shared') saveShared(); else saveData();
+    renderGroups();
   });
 }
 
@@ -815,6 +1160,13 @@ function renderDrawer() {
         <div class="set-row"><span>重置</span><button class="btn danger" id="btn-reset">恢复初始数据</button></div>
       </section>
 
+      ${isAdmin() ? `
+      <section id="sec-shared">
+        <h3>共享站点（管理员）</h3>
+        <p class="hint-text" style="margin-bottom:10px">共享站点对所有人可见，未登录访客也能浏览；仅管理员可以编辑。</p>
+        <div class="set-row"><span>共享分组</span><button class="btn ghost" id="btn-add-shared-group">新建共享分组</button></div>
+      </section>` : ''}
+
       <section>
         <h3>账号（${esc(currentUser.username)}${currentUser.role === 'admin' ? ' · 管理员' : ''}）</h3>
         <div class="set-row"><span>安全</span><button class="btn ghost" id="btn-chpwd">修改密码</button></div>
@@ -896,6 +1248,7 @@ function bindDrawerEvents() {
   });
   $('#btn-chpwd').onclick = changePwdModal;
   $('#btn-logout').onclick = logout;
+  $('#btn-add-shared-group')?.addEventListener('click', () => groupModal(null, 'shared'));
 }
 
 function renderBgConfig() {
@@ -1033,6 +1386,9 @@ function helpModal() {
       <li><b>拖拽排序</b>：拖动卡片调整顺序、跨分组移动；拖动分组左侧 ⋮⋮ 手柄调整分组顺序</li>
       <li><b>分组</b>：眼睛 = 隐藏/显示组内网址；箭头 = 折叠；⋯ = 重命名/删除/新建</li>
       <li><b>网址</b>：悬停卡片出现编辑/删除；删除支持 5 秒撤销；内网地址自动标「内网」角标</li>
+      <li><b>公网 / 内网</b>：顶部切换打开模式；网址可同时保存公网和内网地址，两者都填时按模式打开，只填一个时始终打开该地址</li>
+      <li><b>图标</b>：默认自动抓取网站 favicon；编辑网址时可填写图标 URL 或上传图片，也可随时切回自动图标</li>
+      <li><b>共享站点</b>：标记「共享」的分组所有人可见（含未登录访客），由管理员统一维护；其余为个人私有收藏，仅自己可见</li>
       <li><b>多设备</b>：数据保存在服务端，其他设备登录同一账号自动同步</li>
       <li><b>备份</b>：设置 → 数据 → 导出 JSON，建议定期备份</li>
     </ul>
@@ -1046,7 +1402,10 @@ document.addEventListener('keydown', e => {
   const inInput = /INPUT|TEXTAREA|SELECT/.test(document.activeElement?.tagName || '');
   if (e.key === '/' && !inInput) { e.preventDefault(); $('#search-input').focus(); }
   if (e.key === 'Escape') { closeAllDropdowns(); }
-  if ((e.key === 'n' || e.key === 'N') && !inInput) { e.preventDefault(); bookmarkModal(null, 'g_default'); }
+  if ((e.key === 'n' || e.key === 'N') && !inInput) {
+    e.preventDefault();
+    if (currentUser) bookmarkModal(null, 'g_default'); else openAuth();
+  }
 });
 
 /* ================= 视图切换 / 头部按钮 ================= */
@@ -1055,11 +1414,16 @@ function initHeader() {
     data.settings.viewMode = data.settings.viewMode === 'grid' ? 'list' : 'grid';
     saveData(); renderHeader(); renderGroups();
   };
+  $('#net-mode-toggle').addEventListener('click', e => {
+    const btn = e.target.closest('button[data-mode]');
+    if (btn) setNetMode(btn.dataset.mode);
+  });
   $('#add-bookmark-btn').onclick = () => bookmarkModal(null, 'g_default');
   $('#settings-btn').onclick = () => openSettings();
   $('#drawer-overlay').onclick = closeSettings;
   $('#user-btn').onclick = ev => {
     ev.stopPropagation();
+    if (!currentUser) { openAuth(); return; }
     const menu = $('#user-menu');
     const wasHidden = menu.classList.contains('hidden');
     closeAllDropdowns();
@@ -1082,7 +1446,7 @@ function initHeader() {
   initDnd();
   window.addEventListener('resize', debounce(() => { if (data) renderGroups(); }, 160));
   window.addEventListener('focus', pullLatest);
-  window.addEventListener('beforeunload', () => { if (dirty) syncNow(); });
+  window.addEventListener('beforeunload', () => { if (dirty) syncNow(); if (sharedDirty) syncSharedNow(); });
 
   // 注册开关：关闭时隐藏注册页签
   try {
@@ -1090,12 +1454,16 @@ function initHeader() {
     if (!cfg.allowRegistration) $('#tab-register').classList.add('hidden');
   } catch { /* 忽略 */ }
 
-  // 已登录（Cookie 有效）则直接进入主界面
+  // 已登录（Cookie 有效）则直接进入主界面；否则进入游客模式（仅浏览共享站点）
   try {
     const r = await api('/api/auth/me');
-    enterApp(r.user);
-  } catch {
+    await enterApp(r.user);
+  } catch (e) {
+    if (e.status === 401) {
+      try { await enterGuest(); return; } catch { /* 共享站点加载失败时退回登录页 */ }
+    }
     $('#auth-view').classList.remove('hidden');
+    $('#auth-back').classList.add('hidden');
     setTimeout(() => $('#auth-username').focus(), 60);
   }
 })();

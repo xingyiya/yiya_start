@@ -3,6 +3,7 @@ import { existsSync } from 'node:fs';
 import { writeFile, readFile } from 'node:fs/promises';
 import path from 'node:path';
 import { db, UPLOAD_DIR, FAVICON_DIR } from './db.js';
+import { sharedHostSet } from './routes-shared.js';
 import { sendJson, readJson, uid, now } from './util.js';
 
 const MIME = { png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', webp: 'image/webp', gif: 'image/gif', svg: 'image/svg+xml', ico: 'image/x-icon' };
@@ -153,9 +154,15 @@ async function resolveFavicon(target, { refresh = false } = {}) {
 
 export const miscRoutes = {
   /** GET /api/favicon?url=<目标网址>[&refresh=1] — 返回图标图片，失败 404（前端回退字母图标） */
-  async 'GET /api/favicon'(req, res, { query }) {
+  async 'GET /api/favicon'(req, res, { query, user }) {
     const target = query.get('url') || '';
-    const refresh = query.get('refresh') === '1';
+    const refresh = query.get('refresh') === '1' && !!user;
+    // 未登录访客只允许抓取共享站点中出现过的主机，避免公开的抓取接口被用于探测内网
+    if (!user) {
+      let host = '';
+      try { host = new URL(target).host; } catch { /* 非法地址直接按失败处理 */ }
+      if (!host || !sharedHostSet().has(host)) return sendJson(res, 404, { error: 'no favicon' });
+    }
     const hit = await resolveFavicon(target, { refresh });
     if (!hit) return sendJson(res, 404, { error: 'no favicon' });
     const ext = extOf(hit.file);
@@ -168,29 +175,36 @@ export const miscRoutes = {
     res.end(buf);
   },
 
-  /** POST /api/upload — { kind, filename, dataBase64(dataURL) } → { path } */
+  /**
+   * POST /api/upload — { kind, filename, dataBase64(dataURL), shared? } → { path }
+   * shared=true 时仅管理员可用，文件存入 shared 目录并对所有访客公开（用于共享站点图标）
+   */
   async 'POST /api/upload'(req, res, { user }) {
-    const { kind, filename = '', dataBase64 = '' } = await readJson(req, 12 * 1024 * 1024);
+    const { kind, filename = '', dataBase64 = '', shared = false } = await readJson(req, 12 * 1024 * 1024);
     if (kind !== 'background' && kind !== 'icon') return sendJson(res, 400, { error: '不支持的上传类型' });
+    if (shared && user.role !== 'admin') return sendJson(res, 403, { error: '仅管理员可上传共享图标' });
     const m = dataBase64.match(/^data:image\/(png|jpe?g|webp|gif);base64,(.+)$/s);
     if (!m) return sendJson(res, 400, { error: '仅支持 png/jpg/webp/gif 图片' });
     const buf = Buffer.from(m[2], 'base64');
     if (buf.length > UPLOAD_LIMIT) return sendJson(res, 413, { error: '图片超过 8MB，请压缩后再试' });
 
-    const dir = path.join(UPLOAD_DIR, user.id);
+    const owner = shared ? 'shared' : user.id;
+    const dir = path.join(UPLOAD_DIR, owner);
     const file = uid('up_') + '.' + (m[1] === 'jpeg' ? 'jpg' : m[1]);
     const { mkdir } = await import('node:fs/promises');
     await mkdir(dir, { recursive: true });
     await writeFile(path.join(dir, file), buf);
-    sendJson(res, 201, { path: `/uploads/${user.id}/${file}` });
+    sendJson(res, 201, { path: `/uploads/${owner}/${file}` });
   },
 
-  /** GET /uploads/<userId>/<file> — 仅本人可访问（路径防穿越） */
+  /** GET /uploads/<userId>/<file> — 本人可访问；/uploads/shared/* 对所有访客公开（路径防穿越） */
   async 'GET /uploads/*'(req, res, { user, pathname }) {
     const rel = pathname.slice('/uploads/'.length);
     const parts = rel.split('/');
-    if (parts.length !== 2 || parts[0] !== user.id) return sendJson(res, 403, { error: '无权访问' });
+    if (parts.length !== 2) return sendJson(res, 403, { error: '无权访问' });
     const [uidPart, file] = parts;
+    const isShared = uidPart === 'shared';
+    if (!isShared && (!user || uidPart !== user.id)) return sendJson(res, 403, { error: '无权访问' });
     if (!/^[\w.-]+$/.test(uidPart) || !/^[\w.-]+$/.test(file)) return sendJson(res, 400, { error: '非法路径' });
     const full = path.join(UPLOAD_DIR, uidPart, file);
     if (!existsSync(full)) return sendJson(res, 404, { error: '文件不存在' });
@@ -199,7 +213,7 @@ export const miscRoutes = {
     res.writeHead(200, {
       'Content-Type': MIME[ext] || 'application/octet-stream',
       'Content-Length': buf.length,
-      'Cache-Control': 'private, max-age=31536000, immutable',
+      'Cache-Control': isShared ? 'public, max-age=31536000, immutable' : 'private, max-age=31536000, immutable',
     });
     res.end(buf);
   },

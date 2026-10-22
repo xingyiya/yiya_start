@@ -71,3 +71,11 @@ export function isValidDoc(doc) {
     && Array.isArray(doc.bookmarks)
     && Array.isArray(doc.engines);
 }
+
+/** 校验共享站点文档结构（只含分组与网址） */
+export function isValidSharedDoc(doc) {
+  return doc
+    && typeof doc === 'object'
+    && Array.isArray(doc.groups)
+    && Array.isArray(doc.bookmarks);
+}

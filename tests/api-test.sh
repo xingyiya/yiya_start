@@ -28,12 +28,14 @@ check "初始含默认分组" "$(echo $R | grep -o 'g_default' | head -1)" "g_de
 BASE_TS=$(echo $R | grep -o '"updatedAt":[0-9]*' | grep -o '[0-9]*')
 
 # alice 添加一个书签后保存
-NEW_DOC='{"version":1,"settings":{"theme":"dark"},"groups":[{"id":"g_default","name":"默认分组","order":0,"hidden":false,"collapsed":false,"isPrivate":false}],"bookmarks":[{"id":"b_t1","groupId":"g_default","name":"测试站","url":"http://192.168.1.1:8080","order":0}],"engines":[]}'
+NEW_DOC='{"version":1,"settings":{"theme":"dark","networkMode":"public"},"groups":[{"id":"g_default","name":"默认分组","order":0,"hidden":false,"collapsed":false,"isPrivate":false}],"bookmarks":[{"id":"b_t1","groupId":"g_default","name":"测试站","publicUrl":"https://example.com","intranetUrl":"http://192.168.1.1:8080","order":0}],"engines":[]}'
 R=$(curl -s -b $JAR_A -X PUT $BASE/api/data -H 'Content-Type: application/json' -d "{\"doc\":$NEW_DOC,\"baseUpdatedAt\":$BASE_TS}")
 NEW_TS=$(echo $R | grep -o '"updatedAt":[0-9]*' | grep -o '[0-9]*')
 [ -n "$NEW_TS" ] && ok "PUT /api/data 保存成功" || bad "保存数据" "$R"
 R=$(curl -s -b $JAR_A $BASE/api/data)
 check "读取到已保存的书签" "$(echo $R | grep -o '测试站')" "测试站"
+check "公网地址已保存" "$(echo $R | grep -o '"publicUrl":"https://example.com"')" '"publicUrl":"https://example.com"'
+check "内网地址已保存" "$(echo $R | grep -o '"intranetUrl":"http://192.168.1.1:8080"')" '"intranetUrl":"http://192.168.1.1:8080"'
 # 用旧 base 再保存 → 应 409
 CODE=$(curl -s -o /dev/null -w "%{http_code}" -b $JAR_A -X PUT $BASE/api/data -H 'Content-Type: application/json' -d "{\"doc\":$NEW_DOC,\"baseUpdatedAt\":$BASE_TS}")
 check "过期 baseUpdatedAt 触发 409 冲突" "$CODE" "409"
@@ -59,7 +61,28 @@ check "他人访问上传文件被 403" "$CODE" "403"
 CODE=$(curl -s -o /dev/null -w "%{http_code}" "$BASE$UP_PATH")
 check "未登录访问上传文件被 401" "$CODE" "401"
 
-echo "== 5. 其他 =="
+echo "== 5. 共享站点 =="
+R=$(curl -s "$BASE/api/shared")
+check "未登录可读取共享站点" "$(echo $R | grep -o '"canEdit":false')" '"canEdit":false'
+SHARED_TS=$(echo $R | grep -o '"updatedAt":[0-9]*' | grep -o '[0-9]*' | head -1)
+SHARED_DOC='{"version":1,"groups":[{"id":"sg_default","name":"共享站点","order":0,"hidden":false,"collapsed":false,"isPrivate":false}],"bookmarks":[{"id":"sb_t1","groupId":"sg_default","name":"共享测试站","publicUrl":"https://example.com","intranetUrl":"http://10.0.0.5:9000","icon":"","order":0}]}'
+CODE=$(curl -s -o /dev/null -w "%{http_code}" -b $JAR_B -X PUT "$BASE/api/shared" -H 'Content-Type: application/json' -d "{\"doc\":$SHARED_DOC,\"baseUpdatedAt\":$SHARED_TS}")
+check "普通用户不能修改共享站点" "$CODE" "403"
+SHARED_NEW_TS=$(curl -s -b $JAR_A -X PUT "$BASE/api/shared" -H 'Content-Type: application/json' -d "{\"doc\":$SHARED_DOC,\"baseUpdatedAt\":$SHARED_TS}" | grep -o '"updatedAt":[0-9]*' | grep -o '[0-9]*')
+[ -n "$SHARED_NEW_TS" ] && ok "管理员可修改共享站点" || bad "管理员修改共享站点" "失败"
+R=$(curl -s "$BASE/api/shared")
+check "游客可见共享网址" "$(echo $R | grep -o '共享测试站')" "共享测试站"
+CODE=$(curl -s -o /dev/null -w "%{http_code}" "$BASE/api/favicon?url=https://github.com")
+check "游客不能抓取非共享站点图标" "$CODE" "404"
+R=$(curl -s -b $JAR_A -X POST $BASE/api/upload -H 'Content-Type: application/json' -d "{\"kind\":\"icon\",\"filename\":\"i.png\",\"shared\":true,\"dataBase64\":\"$PNG_B64\"}")
+SHARED_UP=$(echo $R | grep -o '/uploads/shared/[^"]*')
+[ -n "$SHARED_UP" ] && ok "管理员可上传共享图标: $SHARED_UP" || bad "上传共享图标" "$R"
+CODE=$(curl -s -o /dev/null -w "%{http_code}" "$BASE$SHARED_UP")
+check "未登录可访问共享图标" "$CODE" "200"
+CODE=$(curl -s -o /dev/null -w "%{http_code}" -b $JAR_B -X POST $BASE/api/upload -H 'Content-Type: application/json' -d "{\"kind\":\"icon\",\"shared\":true,\"dataBase64\":\"$PNG_B64\"}")
+check "普通用户不能上传共享图标" "$CODE" "403"
+
+echo "== 6. 其他 =="
 CODE=$(curl -s -o /dev/null -w "%{http_code}" -b $JAR_A "$BASE/api/favicon?url=http://nonexistent-host-12345.invalid")
 check "favicon 抓取失败返回 404（前端回退字母图标）" "$CODE" "404"
 CODE=$(curl -s -o /dev/null -w "%{http_code}" "$BASE/js/app.js")

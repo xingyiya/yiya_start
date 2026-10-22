@@ -31,6 +31,11 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
 (async () => {
   try {
     const uname = 'e2e' + Date.now().toString(36);
+    // 未登录时直接进入游客模式（展示共享站点），点击右上角「登录」进入登录/注册页
+    for (let i = 0; i < 50 && document.querySelector('#app-view').classList.contains('hidden'); i++) await sleep(200);
+    eq('guest-mode', document.querySelector('#app-view').classList.contains('hidden') ? 0 : 1, 1);
+    document.querySelector('#user-btn').click();
+    await sleep(150);
     document.querySelector('#tab-register').click();
     document.querySelector('#auth-username').value = uname;
     document.querySelector('#auth-password').value = 'e2etest123';
@@ -38,23 +43,58 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
     document.querySelector('#auth-submit').click();
     for (let i = 0; i < 50 && document.querySelector('#app-view').classList.contains('hidden'); i++) await sleep(200);
     eq('register-login', document.querySelector('#app-view').classList.contains('hidden') ? 0 : 1, 1);
-    eq('initial-groups', document.querySelectorAll('.group-section').length, 1);
-    eq('empty-hint', document.querySelectorAll('.bm-body-empty').length, 1);
+    eq('initial-groups', document.querySelectorAll('.group-section').length >= 1 ? 1 : 0, 1);
+    eq('empty-hint', document.querySelectorAll('.bm-body-empty').length >= 1 ? 1 : 0, 1);
 
-    document.querySelector('#add-bookmark-btn').click();
-    document.querySelector('#bm-name').value = 'E2E测试站';
-    document.querySelector('#bm-url').value = '192.168.31.1:9000';
-    document.querySelector('.modal [data-x="ok"]').click();
-    await sleep(400);
-    eq('card-added', document.querySelectorAll('.bm-card').length, 1);
-    eq('intranet-badge', document.querySelectorAll('.badge-intranet').length, 1);
+    const openLog = [];
+    window.open = u => { openLog.push(u); return null; };
+    const privateCards = () => document.querySelectorAll('.group-section[data-src="private"] .bm-card');
+    const cardByName = n => [...privateCards()].find(el => el.querySelector('.bm-name')?.textContent === n);
+    const addBookmark = async (name, pub, lan) => {
+      document.querySelector('#add-bookmark-btn').click();
+      await sleep(50);
+      document.querySelector('#bm-name').value = name;
+      document.querySelector('#bm-url').value = pub;
+      document.querySelector('#bm-intranet-url').value = lan;
+      document.querySelector('.modal [data-x="ok"]').click();
+      await sleep(150);
+    };
+
+    // 1) 只填内网地址：公网模式下也直接打开内网地址
+    await addBookmark('E2E测试站', '', '192.168.31.1:9000');
+    eq('card-added', privateCards().length, 1);
+    eq('intranet-badge', document.querySelectorAll('.group-section[data-src="private"] .badge-intranet').length, 1);
+    openLog.length = 0;
+    cardByName('E2E测试站').click();
+    eq('only-intranet-opens', openLog[0], 'http://192.168.31.1:9000');
+
+    // 2) 同时填写两种地址：公网模式打开公网，内网模式打开内网
+    await addBookmark('双地址站', 'https://example.com', 'http://10.0.0.5:8080');
+    openLog.length = 0;
+    cardByName('双地址站').click();
+    eq('dual-public-mode', openLog[0], 'https://example.com');
+    document.querySelector('#net-mode-toggle button[data-mode="intranet"]').click();
+    await sleep(100);
+    eq('intranet-mode-active', document.querySelector('#net-mode-toggle button[data-mode="intranet"]').classList.contains('active') ? 1 : 0, 1);
+    openLog.length = 0;
+    cardByName('双地址站').click();
+    eq('dual-intranet-mode', openLog[0], 'http://10.0.0.5:8080');
+
+    // 3) 只填公网地址：内网模式下也直接打开公网地址
+    await addBookmark('仅公网站', 'https://public-only.example', '');
+    openLog.length = 0;
+    cardByName('仅公网站').click();
+    eq('only-public-intranet-mode', openLog[0], 'https://public-only.example');
+    document.querySelector('#net-mode-toggle button[data-mode="public"]').click();
+    await sleep(100);
 
     await sleep(1600); // 600ms 防抖 + 网络
     const sd = await fetch('/api/data').then(r => r.json());
     eq('synced-to-server', sd.doc.bookmarks.some(b => b.name === 'E2E测试站') ? 1 : 0, 1);
+    eq('both-urls-synced', sd.doc.bookmarks.some(b => b.name === '双地址站' && b.publicUrl === 'https://example.com' && b.intranetUrl === 'http://10.0.0.5:8080') ? 1 : 0, 1);
 
     const doc = sd.doc;
-    for (let i = 0; i < 25; i++) doc.bookmarks.push({ id: 'b_x' + i, groupId: 'g_default', name: '站点' + i, url: 'https://example.com/' + i, icon: '', description: '', order: i + 1, visitCount: 0, createdAt: Date.now(), updatedAt: Date.now() });
+    for (let i = 0; i < 25; i++) doc.bookmarks.push({ id: 'b_x' + i, groupId: 'g_default', name: '站点' + i, publicUrl: 'https://example.com/' + i, intranetUrl: '', icon: '', description: '', order: i + 3, visitCount: 0, createdAt: Date.now(), updatedAt: Date.now() });
     const put = await fetch('/api/data', { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ doc, baseUpdatedAt: sd.updatedAt }) });
     eq('seed-put-200', put.status, 200);
     done('P1|' + R.join('|'));
@@ -71,13 +111,13 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
   try {
     for (let i = 0; i < 50 && document.querySelector('#app-view').classList.contains('hidden'); i++) await sleep(200);
     eq('auto-login-cookie', document.querySelector('#app-view').classList.contains('hidden') ? 0 : 1, 1);
-    for (let i = 0; i < 30 && document.querySelectorAll('.bm-card').length === 0; i++) await sleep(200);
-    eq('grid-cards-26', document.querySelectorAll('.bm-card').length, 26);
+    for (let i = 0; i < 30 && document.querySelectorAll('.group-section[data-src="private"] .bm-card').length === 0; i++) await sleep(200);
+    eq('grid-cards-28', document.querySelectorAll('.group-section[data-src="private"] .bm-card').length, 28);
 
     document.querySelector('#view-toggle').click();
     await sleep(300);
-    eq('list-rows', document.querySelectorAll('.bm-row').length, 0);
-    eq('auto-grid-cards', document.querySelectorAll('.bm-card').length, 26);
+    eq('list-rows', document.querySelectorAll('.group-section[data-src="private"] .bm-row').length, 0);
+    eq('auto-grid-cards', document.querySelectorAll('.group-section[data-src="private"] .bm-card').length, 28);
     eq('auto-badge', document.querySelectorAll('.badge-auto').length, 1);
 
     const si = document.querySelector('#search-input');

@@ -38,6 +38,13 @@ CREATE TABLE IF NOT EXISTS user_data (
   updated_at INTEGER NOT NULL
 );
 
+-- 共享站点文档（全局唯一，仅管理员可写）
+CREATE TABLE IF NOT EXISTS shared_data (
+  id         INTEGER PRIMARY KEY CHECK (id = 1),
+  doc        TEXT NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+
 -- favicon 磁盘缓存
 CREATE TABLE IF NOT EXISTS favicons (
   host       TEXT PRIMARY KEY,

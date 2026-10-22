@@ -1,3 +1,14 @@
+/** 共享站点文档：所有人（含未登录访客）可见，仅管理员可编辑 */
+export function starterSharedDoc() {
+  return {
+    version: 1,
+    groups: [
+      { id: 'sg_default', name: '共享站点', order: 0, hidden: false, collapsed: false, isPrivate: false },
+    ],
+    bookmarks: [],
+  };
+}
+
 /** 新账号的初始数据文档（结构与 docs/需求文档.md 第 5 章一致） */
 export function starterDoc() {
   return {
@@ -10,6 +21,7 @@ export function starterDoc() {
       openInNewTab: true,
       showRecentGroup: false,
       cardSize: 'medium',
+      networkMode: 'public',
     },
     groups: [
       { id: 'g_default', name: '默认分组', order: 0, hidden: false, collapsed: false, isPrivate: false },

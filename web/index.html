@@ -14,6 +14,7 @@
 <!-- ============ 登录 / 注册 ============ -->
 <div id="auth-view" class="hidden">
   <div class="auth-card">
+    <button id="auth-back" class="auth-back hidden">← 返回导航</button>
     <div class="auth-logo">yiya<em>_start</em></div>
     <p class="auth-sub">个人导航页</p>
     <div class="auth-tabs">
@@ -51,6 +52,10 @@
     </div>
 
     <div class="header-actions">
+      <div id="net-mode-toggle" class="seg net-mode-seg" title="切换 公网 / 内网 打开模式">
+        <button type="button" data-mode="public" class="active">公网</button>
+        <button type="button" data-mode="intranet">内网</button>
+      </div>
       <button id="view-toggle" class="icon-btn" title="切换 网格/列表 视图"></button>
       <button id="add-bookmark-btn" class="icon-btn" title="添加网址（N）">
         <svg viewBox="0 0 24 24" width="20" height="20"><path d="M12 5v14M5 12h14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>

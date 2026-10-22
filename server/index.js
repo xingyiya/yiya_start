@@ -5,6 +5,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { authRoutes } from './routes-auth.js';
 import { dataRoutes } from './routes-data.js';
+import { sharedRoutes } from './routes-shared.js';
 import { miscRoutes } from './routes-misc.js';
 import { getSessionUser, SESSION_COOKIE } from './auth.js';
 import { gcSessions } from './db.js';
@@ -15,8 +16,11 @@ const WEB_DIR = path.join(__dirname, '..', 'web');
 const PORT = Number(process.env.PORT || 3000);
 const HOST = process.env.HOST || '0.0.0.0';
 
-const routes = { ...authRoutes, ...dataRoutes, ...miscRoutes };
-const PUBLIC_ROUTES = new Set(['POST /api/auth/login', 'POST /api/auth/register', 'GET /api/auth/config']);
+const routes = { ...authRoutes, ...dataRoutes, ...sharedRoutes, ...miscRoutes };
+const PUBLIC_ROUTES = new Set([
+  'POST /api/auth/login', 'POST /api/auth/register', 'GET /api/auth/config',
+  'GET /api/shared', 'GET /api/favicon',
+]);
 
 const MIME = {
   html: 'text/html; charset=utf-8', css: 'text/css; charset=utf-8', js: 'text/javascript; charset=utf-8',
@@ -62,7 +66,11 @@ const server = http.createServer(async (req, res) => {
       const cookies = parseCookies(req);
       const token = cookies[SESSION_COOKIE];
       const user = getSessionUser(token);
-      if (!PUBLIC_ROUTES.has(routeKey) && !user) return sendJson(res, 401, { error: '未登录或会话已过期' });
+      // 共享站点的图标资源对所有访客公开
+      const isPublicUpload = req.method === 'GET' && pathname.startsWith('/uploads/shared/');
+      if (!PUBLIC_ROUTES.has(routeKey) && !isPublicUpload && !user) {
+        return sendJson(res, 401, { error: '未登录或会话已过期' });
+      }
       const ctx = { user, token, query: url.searchParams, pathname, clientKey: req.socket.remoteAddress || 'unknown' };
       return await handler(req, res, ctx);
     }
