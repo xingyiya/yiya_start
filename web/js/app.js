@@ -411,6 +411,81 @@ function applyTheme() {
   document.documentElement.dataset.theme = dark ? 'dark' : 'light';
 }
 
+/** 背景明暗检测：用于自动切换页面文字/图标颜色 */
+let bgToneSeq = 0;
+const bgImageLumCache = new Map();
+
+function perceivedLuminance(r, g, b) {
+  return 0.299 * r + 0.587 * g + 0.114 * b;
+}
+
+function cssColorLuminance(str) {
+  const hexes = String(str).match(/#([0-9a-f]{3}|[0-9a-f]{6})\b/gi);
+  if (!hexes?.length) return null;
+  const values = hexes.map(h => {
+    let c = h.slice(1);
+    if (c.length === 3) c = c.split('').map(x => x + x).join('');
+    return perceivedLuminance(parseInt(c.slice(0, 2), 16), parseInt(c.slice(2, 4), 16), parseInt(c.slice(4, 6), 16)) / 255;
+  });
+  return values.reduce((a, b) => a + b, 0) / values.length;
+}
+
+function sampleImageLuminance(url) {
+  if (bgImageLumCache.has(url)) return bgImageLumCache.get(url);
+  const p = new Promise(resolve => {
+    const img = new Image();
+    img.crossOrigin = 'anonymous';
+    img.onload = () => {
+      try {
+        const size = 32;
+        const canvas = document.createElement('canvas');
+        canvas.width = size; canvas.height = size;
+        const ctx = canvas.getContext('2d', { willReadFrequently: true });
+        const scale = Math.max(size / img.naturalWidth, size / img.naturalHeight);
+        const w = img.naturalWidth * scale;
+        const h = img.naturalHeight * scale;
+        ctx.drawImage(img, (size - w) / 2, (size - h) / 2, w, h);
+        const pixels = ctx.getImageData(0, 0, size, size).data;
+        let sum = 0, count = 0;
+        for (let i = 0; i < pixels.length; i += 4) {
+          if (pixels[i + 3] < 16) continue;
+          sum += perceivedLuminance(pixels[i], pixels[i + 1], pixels[i + 2]);
+          count++;
+        }
+        resolve(count ? sum / count / 255 : null);
+      } catch { resolve(null); }
+    };
+    img.onerror = () => resolve(null);
+    img.src = url;
+  });
+  bgImageLumCache.set(url, p);
+  return p;
+}
+
+function setBgTone(tone) {
+  const mask = $('#bg-mask');
+  if (tone === 'dark' || tone === 'light') {
+    document.body.dataset.bgTone = tone;
+    // 遮罩与文字颜色相反，进一步提升可读性
+    mask.style.setProperty('--mask-color', tone === 'dark' ? '0,0,0' : '255,255,255');
+  } else {
+    delete document.body.dataset.bgTone;
+    mask.style.removeProperty('--mask-color');
+  }
+}
+
+async function applyBackgroundContrast(b) {
+  const seq = ++bgToneSeq;
+  let lum = null;
+  if (b.type === 'color') lum = cssColorLuminance(b.color);
+  else if (b.type === 'gradient') lum = cssColorLuminance(GRADIENT_PRESETS[b.gradient] || GRADIENT_PRESETS[0]);
+  else if (b.type === 'image' && b.value) lum = await sampleImageLuminance(b.value);
+  else lum = cssColorLuminance(GRADIENT_PRESETS[0]);
+
+  if (seq !== bgToneSeq) return;
+  setBgTone(lum == null ? null : lum < 0.52 ? 'dark' : 'light');
+}
+
 function applyBackground() {
   const b = data.settings.background;
   const bg = $('#bg');
@@ -426,10 +501,11 @@ function applyBackground() {
   bg.classList.toggle('blur', b.blur > 0);
   bg.style.setProperty('--bg-blur', b.blur + 'px');
   $('#bg-mask').style.setProperty('--mask-opacity', b.maskOpacity);
+  applyBackgroundContrast(b);
 }
 
 function applyCardSize() {
-  const map = { small: { w: 168, i: 32 }, medium: { w: 210, i: 40 }, large: { w: 260, i: 48 } };
+  const map = { small: { w: 84, i: 34 }, medium: { w: 104, i: 42 }, large: { w: 128, i: 52 } };
   const c = map[data.settings.cardSize] || map.medium;
   document.documentElement.style.setProperty('--card-w', c.w + 'px');
   document.documentElement.style.setProperty('--icon-size', c.i + 'px');
@@ -605,7 +681,7 @@ function bookmarkEl(b, mode, src) {
       <button class="bm-act" data-act="edit" title="编辑">${I.edit}</button>
       <button class="bm-act" data-act="del" title="删除">${I.trash}</button>
     </span>` : ''}`;
-  el.title = bookmarkUrlTitle(b) || bookmarkUrl(b);
+  el.title = [b.name, bookmarkUrlTitle(b) || bookmarkUrl(b)].filter(Boolean).join('\n');
   el.querySelector('[data-act="edit"]')?.addEventListener('click', ev => { ev.stopPropagation(); bookmarkModal(b, null, src); });
   el.querySelector('[data-act="del"]')?.addEventListener('click', ev => { ev.stopPropagation(); deleteBookmark(b.id); });
   el.onclick = () => openBookmark(b);
