@@ -540,8 +540,8 @@ function letterIconHtml(name, url, small = false, ver = '', icon = '', badgeUrl 
   const effective = badgeUrl ?? urls[0] ?? '';
   const fav = icon || (urls.length ? faviconFor(urls, ver) : null);
   return `<span class="letter-icon${small ? ' small' : ''}" style="background:hsl(${hue},55%,48%)">
-    <span>${esc([...name][0] || '?')}</span>
-    ${fav ? `<img src="${esc(fav)}" onerror="this.remove()" alt="">` : ''}
+    <span class="letter">${esc([...name][0] || '?')}</span>
+    ${fav ? `<img src="${esc(fav)}" onload="this.parentElement.classList.add('has-icon')" onerror="this.remove()" alt="">` : ''}
     ${effective && isInternalUrl(effective) ? '<span class="badge-intranet">内网</span>' : ''}
   </span>`;
 }
