@@ -38,11 +38,9 @@ cp .env.example .env
 mkdir -p data
 ```
 
-容器内以 `node` 用户（UID 1000）运行。如果宿主机目录权限不匹配，需要授权：
+容器会以 root 短暂启动，由 [docker-entrypoint.js](docker-entrypoint.js) 自动把 `./data`（以及自定义 ID 时的应用目录）调整为 `PUID/PGID`（默认 1000:1000）后，再降权运行应用，因此通常不需要手动 `chown`。
 
-```bash
-sudo chown -R 1000:1000 data
-```
+如果宿主机当前用户不是 UID 1000，请在 `.env` 中把 `PUID`/`PGID` 改成宿主机用户的 ID（`id -u` / `id -g`）。
 
 已有旧数据时，直接把原来的 `data/` 内容放到项目下的 `data/` 即可。如果之前用 `node server/index.js` 直接运行过，请先停止本地进程，避免两个进程同时读写同一个 SQLite 数据库。
 

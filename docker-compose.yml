@@ -8,6 +8,8 @@ services:
     ports:
       - "${HOST_PORT:-3000}:3000"
     environment:
+      PUID: "${PUID:-1000}"
+      PGID: "${PGID:-1000}"
       ALLOW_REGISTRATION: "${ALLOW_REGISTRATION:-true}"
       FAVICON_MIRROR: "${FAVICON_MIRROR:-}"
       FAVICON_DEBUG: "${FAVICON_DEBUG:-}"

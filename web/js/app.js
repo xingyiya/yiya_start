@@ -611,6 +611,14 @@ function allBookmarks() {
   return [...(shared?.doc.bookmarks || []), ...(data?.bookmarks || [])];
 }
 
+/** 编辑网址时可选的目标分组：管理员可跨共享/私有选择，其他用户仅限自己的私有分组 */
+function bookmarkGroupOptions(src) {
+  if (isAdmin()) return allGroups().map(({ g, src: s }) => ({ id: g.id, name: g.name, src: s }));
+  return [...(src === 'shared' ? shared.doc.groups : data.groups)]
+    .sort((a, b) => a.order - b.order)
+    .map(g => ({ id: g.id, name: g.name, src }));
+}
+
 function renderGroups() {
   const box = $('#groups-container');
   const groups = allGroups().filter(({ g, src }) => {
@@ -819,21 +827,22 @@ function bookmarkModal(b, presetGroupId, presetSrc) {
   const isShared = src === 'shared';
   const doc = isShared ? shared.doc : data;
   const persist = () => (isShared ? saveShared() : saveData());
-  const groups = [...doc.groups].sort((a, c) => a.order - c.order);
+  const groups = bookmarkGroupOptions(src);
   if (!groups.length) {
     toast(isShared ? '请先在设置中新建共享分组' : '请先新建分组');
     return;
   }
   const groupId = isEdit ? b.groupId : (presetGroupId || groups[0].id);
   const { close } = openModal(`
-    <h3>${isEdit ? '编辑' : '添加'}${isShared ? '共享' : ''}网址</h3>
+    <h3 id="bm-title">${isEdit ? '编辑' : '添加'}${isShared ? '共享' : ''}网址</h3>
     <div class="form-row"><label>名称 *</label><input type="text" id="bm-name" maxlength="30" value="${isEdit ? esc(b.name) : ''}" placeholder="如：GitHub"></div>
     <div class="form-row"><label>公网地址</label><input type="text" id="bm-url" value="${isEdit ? esc(b.publicUrl || '') : ''}" placeholder="如：https://github.com"></div>
     <div class="form-row"><label>内网地址</label><input type="text" id="bm-intranet-url" value="${isEdit ? esc(b.intranetUrl || '') : ''}" placeholder="如：http://192.168.1.1:8080 或 http://nas.local"></div>
     <p class="hint-text" style="margin:-4px 0 13px">公网 / 内网地址至少填写一个。两者都填时按顶部「公网 / 内网」模式打开，只填一个时始终打开该地址。</p>
     <div class="form-row"><label>所属分组</label>
-      <select id="bm-group">${groups.map(g => `<option value="${g.id}" ${groupId === g.id ? 'selected' : ''}>${esc(g.name)}</option>`).join('')}</select>
+      <select id="bm-group">${groups.map(g => `<option value="${g.id}" ${groupId === g.id ? 'selected' : ''}>${g.src === 'shared' ? '共享 · ' : ''}${esc(g.name)}</option>`).join('')}</select>
     </div>
+    ${isAdmin() ? '<p class="hint-text" style="margin:-4px 0 13px">管理员可选择共享或私有分组；跨来源保存时网址会移动到对应分组。</p>' : ''}
     <div class="form-row"><label>描述 / 备注（列表模式下展示）</label><input type="text" id="bm-desc" maxlength="60" value="${isEdit ? esc(b.description || '') : ''}"></div>
     <div class="form-row"><label>图标（留空自动抓取网站 favicon）</label>
       <div class="icon-pick">
@@ -848,13 +857,18 @@ function bookmarkModal(b, presetGroupId, presetSrc) {
       </div>
     </div>
     <input type="file" id="bm-icon-file" accept="image/png,image/jpeg,image/webp,image/gif" class="hidden">
-    ${isShared ? '<p class="hint-text">共享网址对所有访客可见，未登录也可使用。</p>' : ''}
+    ${isShared ? '<p id="bm-shared-hint" class="hint-text">共享网址对所有访客可见，未登录也可使用。</p>' : '<p id="bm-shared-hint" class="hint-text hidden">共享网址对所有访客可见，未登录也可使用。</p>'}
     <div class="form-actions">
       <button class="btn ghost" data-x="cancel">取消</button>
       <button class="btn" data-x="ok">${isEdit ? '保存' : '添加'}</button>
     </div>`);
   $('#bm-name').focus();
   $('[data-x="cancel"]').onclick = close;
+  $('#bm-group').addEventListener('change', () => {
+    const toShared = isSharedGroupId($('#bm-group').value);
+    $('#bm-title').textContent = `${isEdit ? '编辑' : '添加'}${toShared ? '共享' : ''}网址`;
+    $('#bm-shared-hint')?.classList.toggle('hidden', !toShared);
+  });
 
   const formPrimaryUrl = () => {
     const pub = normalizeUrl($('#bm-url').value);
@@ -902,7 +916,7 @@ function bookmarkModal(b, presetGroupId, presetSrc) {
       try {
         const r = await api('/api/upload', {
           method: 'POST',
-          body: { kind: 'icon', filename: file.name, dataBase64: reader.result, shared: isShared },
+          body: { kind: 'icon', filename: file.name, dataBase64: reader.result, shared: isSharedGroupId($('#bm-group').value) },
         });
         $('#bm-icon-url').value = r.path;
         updatePreview();
@@ -948,21 +962,38 @@ function bookmarkModal(b, presetGroupId, presetSrc) {
       $('#bm-url').focus();
       return;
     }
+    const targetSrc = isSharedGroupId(group) ? 'shared' : 'private';
+    if (targetSrc === 'shared' && !isAdmin()) return;
+    const targetDoc = targetSrc === 'shared' ? shared.doc : data;
+    if (!targetDoc.groups.some(g => g.id === group)) return;
+    const persistTarget = () => (targetSrc === 'shared' ? saveShared() : saveData());
     const dup = !isEdit && [publicUrl, intranetUrl].find(u =>
-      u && doc.bookmarks.some(x => u === x.publicUrl || u === x.intranetUrl));
+      u && targetDoc.bookmarks.some(x => u === x.publicUrl || u === x.intranetUrl));
     if (dup) {
       confirmModal('地址已存在', `「${esc(dup)}」已在收藏中，确定要重复添加吗？`, '仍然添加', () => doAdd(), false);
       return;
     }
     doAdd();
     function doAdd() {
-      if (isEdit) Object.assign(b, { name, publicUrl, intranetUrl, groupId: group, description, icon, updatedAt: Date.now() });
-      else doc.bookmarks.push({
-        id: uid(isShared ? 'sb' : 'b'), groupId: group, name, publicUrl, intranetUrl, icon, description,
-        order: Math.max(-1, ...doc.bookmarks.filter(x => x.groupId === group).map(x => x.order)) + 1,
-        visitCount: 0, createdAt: Date.now(), updatedAt: Date.now(),
-      });
-      persist(); renderGroups(); close();
+      if (isEdit) {
+        Object.assign(b, { name, publicUrl, intranetUrl, groupId: group, description, icon, updatedAt: Date.now() });
+        if (targetSrc !== src) {
+          // 跨共享/私有来源：从原文档移入目标文档，并排到目标分组末尾
+          doc.bookmarks = doc.bookmarks.filter(x => x.id !== b.id);
+          b.order = Math.max(-1, ...targetDoc.bookmarks.filter(x => x.groupId === group).map(x => x.order)) + 1;
+          targetDoc.bookmarks.push(b);
+          persist();
+        }
+        persistTarget();
+      } else {
+        targetDoc.bookmarks.push({
+          id: uid(targetSrc === 'shared' ? 'sb' : 'b'), groupId: group, name, publicUrl, intranetUrl, icon, description,
+          order: Math.max(-1, ...targetDoc.bookmarks.filter(x => x.groupId === group).map(x => x.order)) + 1,
+          visitCount: 0, createdAt: Date.now(), updatedAt: Date.now(),
+        });
+        persistTarget();
+      }
+      renderGroups(); close();
       toast(isEdit ? '已保存修改' : `已添加「${name}」`);
     }
   };
@@ -1647,7 +1678,7 @@ function helpModal() {
       <li><b>网址</b>：悬停卡片出现编辑/删除；删除支持 5 秒撤销；内网地址自动标「内网」角标</li>
       <li><b>公网 / 内网</b>：顶部切换打开模式；网址可同时保存公网和内网地址，两者都填时按模式打开，只填一个时始终打开该地址</li>
       <li><b>图标</b>：默认自动抓取网站 favicon；编辑网址时可填写图标 URL 或上传图片，也可随时切回自动图标</li>
-      <li><b>共享站点</b>：标记「共享」的分组所有人可见（含未登录访客），由管理员统一维护；其余为个人私有收藏，仅自己可见</li>
+      <li><b>共享站点</b>：标记「共享」的分组所有人可见（含未登录访客），由管理员统一维护；其余为个人私有收藏，仅自己可见。管理员编辑网址时可在共享与私有分组间移动</li>
       <li><b>用户管理（管理员）</b>：右上角账号菜单 → 用户管理，可新建用户、禁用/启用、设置管理员、重置密码或删除账号</li>
       <li><b>多设备</b>：数据保存在服务端，其他设备登录同一账号自动同步</li>
       <li><b>备份</b>：设置 → 数据 → 导出 JSON，建议定期备份</li>
