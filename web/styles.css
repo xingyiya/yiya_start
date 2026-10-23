@@ -335,10 +335,11 @@ body[data-bg-tone="light"] .guest-empty { color: rgba(29, 36, 51, .8); backgroun
 .set-row > span { color: var(--text-dim); flex: none; }
 .set-row .grow { flex: 1; }
 .set-row input[type="range"] { flex: 1; accent-color: var(--accent); }
-.set-row input[type="number"], .set-row input[type="text"], .set-row input[type="url"] {
+.set-row input[type="number"], .set-row input[type="text"], .set-row input[type="url"], .set-row input[type="password"] {
   width: 100%; padding: 8px 10px; border-radius: 8px; font-size: 13px;
   border: 1px solid var(--border); background: rgba(127,127,127,.10); color: var(--text); outline: none;
 }
+.rs-check { display: flex; align-items: center; gap: 6px; color: var(--text); font-size: 13px; }
 .set-row input[type="color"] { width: 42px; height: 28px; border: none; background: none; padding: 0; }
 .seg { display: flex; background: rgba(127,127,127,.14); border-radius: 9px; padding: 3px; }
 .seg button { padding: 6px 12px; border-radius: 7px; font-size: 12.5px; color: var(--text-dim); }

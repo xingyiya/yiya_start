@@ -4,6 +4,7 @@ import { writeFile, readFile } from 'node:fs/promises';
 import path from 'node:path';
 import { db, UPLOAD_DIR, FAVICON_DIR } from './db.js';
 import { sharedHostSet } from './routes-shared.js';
+import { storageWritable, storageReadable, putObject, getObject } from './storage.js';
 import { sendJson, readJson, uid, now } from './util.js';
 
 const MIME = { png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', webp: 'image/webp', gif: 'image/gif', svg: 'image/svg+xml', ico: 'image/x-icon' };
@@ -263,12 +264,24 @@ export const miscRoutes = {
     if (buf.length > UPLOAD_LIMIT) return sendJson(res, 413, { error: '图片超过 8MB，请压缩后再试' });
 
     const owner = shared ? 'shared' : user.id;
+    const ext = m[1] === 'jpeg' ? 'jpg' : m[1];
+    const file = uid('up_') + '.' + ext;
+    const relPath = `${owner}/${file}`;
+    if (storageWritable()) {
+      try {
+        await putObject(`uploads/${relPath}`, buf, MIME[ext] || 'application/octet-stream');
+      } catch (e) {
+        console.error('[storage] 上传失败:', `uploads/${relPath}`, e.message);
+        return sendJson(res, 502, { error: e.message });
+      }
+      return sendJson(res, 201, { path: `/uploads/${relPath}`, storage: 'rustfs' });
+    }
+
     const dir = path.join(UPLOAD_DIR, owner);
-    const file = uid('up_') + '.' + (m[1] === 'jpeg' ? 'jpg' : m[1]);
     const { mkdir } = await import('node:fs/promises');
     await mkdir(dir, { recursive: true });
     await writeFile(path.join(dir, file), buf);
-    sendJson(res, 201, { path: `/uploads/${owner}/${file}` });
+    sendJson(res, 201, { path: `/uploads/${relPath}`, storage: 'local' });
   },
 
   /** GET /uploads/<userId>/<file> — 本人可访问；/uploads/shared/* 对所有访客公开（路径防穿越） */
@@ -280,15 +293,36 @@ export const miscRoutes = {
     const isShared = uidPart === 'shared';
     if (!isShared && (!user || uidPart !== user.id)) return sendJson(res, 403, { error: '无权访问' });
     if (!/^[\w.-]+$/.test(uidPart) || !/^[\w.-]+$/.test(file)) return sendJson(res, 400, { error: '非法路径' });
-    const full = path.join(UPLOAD_DIR, uidPart, file);
-    if (!existsSync(full)) return sendJson(res, 404, { error: '文件不存在' });
     const ext = extOf(file);
-    const buf = await readFile(full);
-    res.writeHead(200, {
+    const headers = {
       'Content-Type': MIME[ext] || 'application/octet-stream',
-      'Content-Length': buf.length,
       'Cache-Control': isShared ? 'public, max-age=31536000, immutable' : 'private, max-age=31536000, immutable',
-    });
-    res.end(buf);
+    };
+
+    // 本地旧文件优先；未命中再回源 RustFS
+    const full = path.join(UPLOAD_DIR, uidPart, file);
+    if (existsSync(full)) {
+      const buf = await readFile(full);
+      res.writeHead(200, { ...headers, 'Content-Length': buf.length });
+      res.end(buf);
+      return;
+    }
+    if (storageReadable()) {
+      try {
+        const obj = await getObject(`uploads/${uidPart}/${file}`);
+        if (obj) {
+          res.writeHead(200, {
+            ...headers,
+            'Content-Type': obj.contentType || headers['Content-Type'],
+            'Content-Length': obj.buf.length,
+          });
+          res.end(obj.buf);
+          return;
+        }
+      } catch (e) {
+        console.error('[storage] 读取对象失败:', `uploads/${uidPart}/${file}`, e.message);
+      }
+    }
+    sendJson(res, 404, { error: '文件不存在' });
   },
 };

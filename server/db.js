@@ -51,6 +51,12 @@ CREATE TABLE IF NOT EXISTS favicons (
   file       TEXT,                 -- 缓存文件名；NULL 表示上次抓取失败
   fetched_at INTEGER NOT NULL
 );
+
+-- 全局应用配置（如 RustFS 对象存储）
+CREATE TABLE IF NOT EXISTS app_settings (
+  key   TEXT PRIMARY KEY,
+  value TEXT NOT NULL
+);
 `);
 
 /** 定期清理过期会话 */

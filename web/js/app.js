@@ -1313,6 +1313,25 @@ function renderDrawer() {
         <h3>共享站点（管理员）</h3>
         <p class="hint-text" style="margin-bottom:10px">共享站点对所有人可见，未登录访客也能浏览；仅管理员可以编辑。</p>
         <div class="set-row"><span>共享分组</span><button class="btn ghost" id="btn-add-shared-group">新建共享分组</button></div>
+      </section>
+
+      <section id="sec-storage">
+        <h3>对象存储（RustFS）</h3>
+        <p class="hint-text" style="margin-bottom:12px">启用后，新上传的图标与背景图片写入 RustFS；访问地址保持不变，私有文件仍由服务端鉴权后代理读取。</p>
+        <div class="set-row"><span>启用</span><input type="checkbox" id="rs-enabled"></div>
+        <div class="set-row"><span>服务地址</span><input type="url" id="rs-endpoint" placeholder="http://192.168.1.10:9000"></div>
+        <div class="set-row"><span>存储桶</span><input type="text" id="rs-bucket" placeholder="如：yiya"></div>
+        <div class="set-row"><span>区域</span><input type="text" id="rs-region" placeholder="us-east-1"></div>
+        <div class="set-row"><span>Access Key</span><input type="text" id="rs-access" autocomplete="off" placeholder="RustFS Access Key"></div>
+        <div class="set-row"><span>Secret Key</span><input type="password" id="rs-secret" autocomplete="new-password" placeholder="留空表示不修改已保存的密钥"></div>
+        <div class="set-row"><span>寻址方式</span><label class="rs-check"><input type="checkbox" id="rs-pathstyle"> Path-style（RustFS 通常需要）</label></div>
+        <div class="set-row" style="justify-content:flex-end">
+          <span style="display:flex;gap:8px">
+            <button class="btn ghost" id="rs-test" type="button">测试连接</button>
+            <button class="btn" id="rs-save" type="button">保存</button>
+          </span>
+        </div>
+        <p class="hint-text" id="rs-status"></p>
       </section>` : ''}
 
       <section>
@@ -1326,6 +1345,73 @@ function renderDrawer() {
   bindDrawerEvents();
   renderBgConfig();
   renderEngineList();
+}
+
+/* ---------- 对象存储（RustFS） ---------- */
+function storageFormValues() {
+  return {
+    enabled: $('#rs-enabled').checked,
+    endpoint: $('#rs-endpoint').value.trim(),
+    bucket: $('#rs-bucket').value.trim(),
+    region: $('#rs-region').value.trim() || 'us-east-1',
+    accessKey: $('#rs-access').value.trim(),
+    secretKey: $('#rs-secret').value,
+    pathStyle: $('#rs-pathstyle').checked,
+  };
+}
+
+async function loadStorageSettings() {
+  if (!$('#sec-storage')) return;
+  const status = $('#rs-status');
+  try {
+    const c = await api('/api/admin/storage');
+    if (!$('#sec-storage')) return; // 抽屉已重新渲染
+    status.style.color = '';
+    $('#rs-enabled').checked = !!c.enabled;
+    $('#rs-endpoint').value = c.endpoint || '';
+    $('#rs-bucket').value = c.bucket || '';
+    $('#rs-region').value = c.region || 'us-east-1';
+    $('#rs-access').value = c.accessKey || '';
+    $('#rs-secret').value = '';
+    $('#rs-secret').placeholder = c.hasSecret ? '已保存，留空不修改' : '填写 Secret Key';
+    $('#rs-pathstyle').checked = c.pathStyle !== false;
+    status.textContent = c.enabled ? '当前已启用 RustFS 存储'
+      : (c.hasSecret ? '当前未启用：新上传文件保存在服务器本地磁盘' : '尚未配置');
+  } catch (e) {
+    if (status) status.textContent = '读取配置失败：' + e.message;
+  }
+}
+
+async function saveStorageSettings() {
+  const btn = $('#rs-save');
+  btn.disabled = true;
+  try {
+    await api('/api/admin/storage', { method: 'PUT', body: storageFormValues() });
+    toast('对象存储配置已保存');
+    await loadStorageSettings();
+  } catch (e) {
+    toast('保存失败：' + e.message);
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+async function testStorageConnection() {
+  const btn = $('#rs-test');
+  const status = $('#rs-status');
+  btn.disabled = true;
+  status.style.color = '';
+  status.textContent = '正在测试连接…';
+  try {
+    const r = await api('/api/admin/storage/test', { method: 'POST', body: storageFormValues() });
+    status.textContent = (r.ok ? '成功：' : '失败：') + r.message;
+    status.style.color = r.ok ? 'var(--accent)' : 'var(--danger)';
+  } catch (e) {
+    status.textContent = '测试失败：' + e.message;
+    status.style.color = 'var(--danger)';
+  } finally {
+    btn.disabled = false;
+  }
 }
 
 function bindDrawerEvents() {
@@ -1398,6 +1484,9 @@ function bindDrawerEvents() {
   $('#btn-logout').onclick = logout;
   $('#btn-manage-users')?.addEventListener('click', () => { closeSettings(); openUserManager(); });
   $('#btn-add-shared-group')?.addEventListener('click', () => groupModal(null, 'shared'));
+  $('#rs-save')?.addEventListener('click', saveStorageSettings);
+  $('#rs-test')?.addEventListener('click', testStorageConnection);
+  if (isAdmin()) loadStorageSettings();
 }
 
 function renderBgConfig() {
