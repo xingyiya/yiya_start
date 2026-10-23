@@ -158,6 +158,8 @@ select option { background: var(--card-solid); color: var(--text); }
   border-radius: 12px; box-shadow: var(--shadow);
   min-width: 180px; padding: 6px; backdrop-filter: blur(20px);
 }
+.context-menu { position: fixed; z-index: 80; min-width: 168px; }
+.dd-sep { height: 1px; margin: 5px 6px; background: var(--border); }
 #engine-dropdown { left: 0; }
 #user-menu { right: 0; }
 .dd-item {
@@ -237,8 +239,6 @@ select option { background: var(--card-solid); color: var(--text); }
   font-size: 12.5px; width: 100%; overflow: hidden;
   text-overflow: ellipsis; white-space: nowrap;
 }
-.bm-card .bm-actions { position: absolute; top: 3px; right: 3px; display: none; gap: 2px; }
-.bm-card:hover .bm-actions { display: flex; }
 
 /* ---------- 列表模式 ---------- */
 .bm-list { display: flex; flex-direction: column; gap: 6px; padding: 6px 4px; }
@@ -251,15 +251,6 @@ select option { background: var(--card-solid); color: var(--text); }
 .bm-row:hover { background: var(--card-hover); }
 .bm-row .bm-name { font-size: 14px; white-space: nowrap; }
 .bm-row .bm-desc { font-size: 12.5px; color: var(--text-dim); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1; }
-.bm-row .bm-actions { display: none; gap: 2px; }
-.bm-row:hover .bm-actions { display: flex; }
-
-.bm-act {
-  width: 24px; height: 24px; border-radius: 6px; display: flex;
-  align-items: center; justify-content: center; color: var(--text-dim);
-  background: var(--card-solid); border: 1px solid var(--border);
-}
-.bm-act:hover { color: var(--text); }
 
 /* 拖拽指示 */
 .bm-card.drag-over-before, .bm-row.drag-over-before { box-shadow: inset 3px 0 0 var(--accent); }

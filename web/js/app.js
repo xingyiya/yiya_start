@@ -696,28 +696,58 @@ function bookmarkEl(b, mode, src) {
   el.innerHTML = `
     ${iconHtml(b)}
     <span class="bm-name">${esc(b.name)}</span>
-    ${mode === 'list' ? `<span class="bm-desc">${esc(desc)}</span>` : ''}
-    ${editable ? `<span class="bm-actions">
-      <button class="bm-act" data-act="edit" title="编辑">${I.edit}</button>
-      <button class="bm-act" data-act="del" title="删除">${I.trash}</button>
-    </span>` : ''}`;
-  el.title = [b.name, bookmarkUrlTitle(b) || bookmarkUrl(b)].filter(Boolean).join('\n');
-  el.querySelector('[data-act="edit"]')?.addEventListener('click', ev => { ev.stopPropagation(); bookmarkModal(b, null, src); });
-  el.querySelector('[data-act="del"]')?.addEventListener('click', ev => { ev.stopPropagation(); deleteBookmark(b.id); });
+    ${mode === 'list' ? `<span class="bm-desc">${esc(desc)}</span>` : ''}`;
+  el.title = [b.name, bookmarkUrlTitle(b) || bookmarkUrl(b), '右键查看更多操作'].filter(Boolean).join('\n');
   el.onclick = () => openBookmark(b);
   return el;
 }
 
-function openBookmark(b) {
+/** 打开指定地址（不受当前公网/内网模式影响） */
+function openBookmarkAt(b, url) {
+  if (!url) return;
   // 共享站点不记录个人访问统计，避免所有访客共同改写共享文档
   if (!isSharedBookmark(b.id)) {
     b.visitCount = (b.visitCount || 0) + 1;
     b.lastVisitedAt = Date.now();
     saveData();
   }
-  const url = bookmarkUrl(b);
-  if (!url) return;
   if (data.settings.openInNewTab) window.open(url, '_blank'); else location.href = url;
+}
+
+function openBookmark(b) {
+  openBookmarkAt(b, bookmarkUrl(b));
+}
+
+/** 书签右键菜单：打开指定地址 / 编辑 / 删除 */
+function openBookmarkMenu(b, src, x, y) {
+  closeAllDropdowns();
+  const editable = src === 'shared' ? isAdmin() : !!currentUser;
+  const items = [
+    { a: 'public', label: '打开公网地址', disabled: !b.publicUrl },
+    { a: 'intranet', label: '打开内网地址', disabled: !b.intranetUrl },
+  ];
+  if (editable) {
+    items.push({ sep: true });
+    items.push({ a: 'edit', label: '编辑' });
+    items.push({ a: 'del', label: '删除', danger: true });
+  }
+
+  const menu = document.createElement('div');
+  menu.className = 'dropdown context-menu';
+  menu.innerHTML = items.map(it => (it.sep
+    ? '<div class="dd-sep"></div>'
+    : `<div class="dd-item${it.danger ? ' danger' : ''}${it.disabled ? ' disabled' : ''}" data-a="${it.a}">${it.label}</div>`)).join('');
+  menu.style.cssText = 'position:fixed;left:-9999px;top:-9999px;';
+  document.body.appendChild(menu);
+  const rect = menu.getBoundingClientRect();
+  menu.style.left = `${Math.max(6, Math.min(x, window.innerWidth - rect.width - 6))}px`;
+  menu.style.top = `${Math.max(6, Math.min(y, window.innerHeight - rect.height - 6))}px`;
+
+  if (b.publicUrl) menu.querySelector('[data-a="public"]')?.addEventListener('click', () => { closeAllDropdowns(); openBookmarkAt(b, b.publicUrl); });
+  if (b.intranetUrl) menu.querySelector('[data-a="intranet"]')?.addEventListener('click', () => { closeAllDropdowns(); openBookmarkAt(b, b.intranetUrl); });
+  menu.querySelector('[data-a="edit"]')?.addEventListener('click', () => { closeAllDropdowns(); bookmarkModal(b, null, src); });
+  menu.querySelector('[data-a="del"]')?.addEventListener('click', () => { closeAllDropdowns(); deleteBookmark(b.id); });
+  activeDropdowns.push(menu);
 }
 
 function deleteBookmark(id) {
@@ -1094,12 +1124,25 @@ function closeAllDropdowns() {
 document.addEventListener('click', e => {
   if (!e.target.closest('#search-box') && !e.target.closest('#user-menu-wrap') && !e.target.closest('.group-more-wrap')) closeAllDropdowns();
 });
+window.addEventListener('scroll', () => {
+  if (activeDropdowns.some(el => el.classList.contains('context-menu'))) closeAllDropdowns();
+}, true);
 
 /* ================= 拖拽排序（F4） ================= */
 let dragCtx = null;
 
 function initDnd() {
   const box = $('#groups-container');
+
+  box.addEventListener('contextmenu', e => {
+    const bmEl = e.target.closest('[data-bmid]');
+    if (!bmEl) return;
+    e.preventDefault();
+    const src = bmEl.dataset.src || 'private';
+    const doc = src === 'shared' ? shared?.doc : data;
+    const b = doc?.bookmarks.find(x => x.id === bmEl.dataset.bmid);
+    if (b) openBookmarkMenu(b, src, e.clientX, e.clientY);
+  });
 
   box.addEventListener('dragstart', e => {
     const bmEl = e.target.closest('[data-bmid]');
@@ -1965,7 +2008,7 @@ function helpModal() {
       <li><b>网格 / 列表</b>：右上角按钮切换；列表模式下分组内容超出一屏设定比例时该分组<b>自动切网格</b>（设置中可调）</li>
       <li><b>拖拽排序</b>：拖动卡片调整顺序、跨分组移动；拖动分组左侧 ⋮⋮ 手柄调整分组顺序（共享与私有分组可自由混排）</li>
       <li><b>分组</b>：眼睛 = 隐藏/显示组内网址；箭头 = 折叠；⋯ = 重命名/删除/新建</li>
-      <li><b>网址</b>：悬停卡片出现编辑/删除；删除支持 5 秒撤销；内网地址自动标「内网」角标</li>
+      <li><b>网址</b>：右键卡片可打开指定公网/内网地址、编辑或删除；删除支持 5 秒撤销；内网地址自动标「内网」角标</li>
       <li><b>公网 / 内网</b>：顶部切换打开模式；网址可同时保存公网和内网地址，两者都填时按模式打开，只填一个时始终打开该地址</li>
       <li><b>图标</b>：默认自动抓取网站 favicon；编辑网址时可填写图标 URL 或上传图片，也可随时切回自动图标</li>
       <li><b>图库</b>：设置 → 图库可查看、上传和删除已上传的图片；管理员可切换管理共享图片，删除被引用的图片时会提示并回退为自动图标 / 默认背景</li>
