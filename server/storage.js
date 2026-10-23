@@ -105,9 +105,10 @@ async function s3Error(res) {
   return msg ? `${msg}（HTTP ${res.status}）` : `HTTP ${res.status}`;
 }
 
-async function s3Request(cfg, method, key, { body, contentType, timeoutMs = REQUEST_TIMEOUT } = {}) {
+async function s3Request(cfg, method, key, { body, contentType, timeoutMs = REQUEST_TIMEOUT, query } = {}) {
   const payload = body ?? Buffer.alloc(0);
   const url = objectUrl(cfg, key);
+  if (query) for (const [k, v] of Object.entries(query)) url.searchParams.set(k, String(v));
   const extra = contentType ? { 'content-type': contentType } : {};
   const headers = signHeaders(cfg, method, url, sha256Hex(payload), extra);
   const ctrl = new AbortController();
@@ -152,6 +153,43 @@ export async function getObject(key) {
     buf: Buffer.from(await res.arrayBuffer()),
     contentType: res.headers.get('content-type') || 'application/octet-stream',
   };
+}
+
+const xmlDecode = s => s
+  .replace(/&lt;/g, '<').replace(/&gt;/g, '>')
+  .replace(/&quot;/g, '"').replace(/&apos;/g, "'").replace(/&amp;/g, '&');
+
+/** 列出指定前缀下的对象（单页最多 1000 个） */
+export async function listObjects(prefix) {
+  const cfg = getStorageConfig();
+  if (!storageReadable(cfg)) return [];
+  const res = await s3Request(cfg, 'GET', '', {
+    query: { 'list-type': '2', prefix, 'max-keys': '1000' },
+  });
+  if (!res.ok) throw Object.assign(new Error(await s3Error(res)), { status: 502 });
+  const xml = await res.text();
+  const out = [];
+  for (const m of xml.matchAll(/<Contents>([\s\S]*?)<\/Contents>/g)) {
+    const block = m[1];
+    const key = xmlDecode(block.match(/<Key>([\s\S]*?)<\/Key>/)?.[1] || '');
+    if (!key) continue;
+    out.push({
+      key,
+      size: Number(block.match(/<Size>(\d+)<\/Size>/)?.[1] || 0),
+      updatedAt: Date.parse(block.match(/<LastModified>([^<]+)<\/LastModified>/)?.[1] || '') || 0,
+    });
+  }
+  return out;
+}
+
+/** 删除对象；不存在返回 false */
+export async function deleteObject(key) {
+  const cfg = getStorageConfig();
+  if (!storageReadable(cfg)) return false;
+  const res = await s3Request(cfg, 'DELETE', key);
+  if (res.status === 404) return false;
+  if (!res.ok) throw Object.assign(new Error(await s3Error(res)), { status: 502 });
+  return true;
 }
 
 /** 测试连接：先 HEAD 存储桶，再写入并删除一个探测对象（部分代理只放行 HEAD/GET） */

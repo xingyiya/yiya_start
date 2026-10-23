@@ -1207,11 +1207,164 @@ function openSettings(anchor) {
   renderDrawer();
   $('#drawer-overlay').classList.remove('hidden');
   $('#settings-drawer').classList.remove('hidden');
-  if (anchor === 'engines') setTimeout(() => $('#sec-engines')?.scrollIntoView({ behavior: 'smooth' }), 60);
+  if (anchor === 'engines') {
+    const sec = $('#sec-engines');
+    expandSection(sec);
+    setTimeout(() => sec?.scrollIntoView({ behavior: 'smooth' }), 60);
+  }
 }
 function closeSettings() {
   $('#drawer-overlay').classList.add('hidden');
   $('#settings-drawer').classList.add('hidden');
+}
+
+/* ---------- 设置分组折叠 ---------- */
+const COLLAPSE_KEY = 'yiya.collapsedSections';
+let collapsedSections = new Set();
+try { collapsedSections = new Set(JSON.parse(localStorage.getItem(COLLAPSE_KEY) || '[]')); } catch { /* 忽略 */ }
+
+function saveCollapsedSections() {
+  try { localStorage.setItem(COLLAPSE_KEY, JSON.stringify([...collapsedSections])); } catch { /* 忽略 */ }
+}
+
+function setupCollapsibleSections() {
+  $$('#settings-drawer .drawer-body > section').forEach(sec => {
+    if (sec.dataset.collapsible) return;
+    const h = [...sec.children].find(el => el.tagName === 'H3');
+    if (!h) return;
+    sec.dataset.collapsible = '1';
+    const key = sec.id || h.textContent.trim();
+    const body = document.createElement('div');
+    body.className = 'section-body';
+    while (h.nextSibling) body.appendChild(h.nextSibling);
+    sec.appendChild(body);
+    h.classList.add('section-toggle');
+    const icon = document.createElement('span');
+    icon.className = 'section-chevron';
+    icon.innerHTML = I.chevron;
+    h.appendChild(icon);
+    const apply = collapse => {
+      body.classList.toggle('hidden', collapse);
+      sec.classList.toggle('collapsed', collapse);
+      if (collapse) collapsedSections.add(key); else collapsedSections.delete(key);
+      saveCollapsedSections();
+    };
+    if (collapsedSections.has(key)) apply(true);
+    h.addEventListener('click', () => apply(!sec.classList.contains('collapsed')));
+  });
+}
+
+function expandSection(sec) {
+  if (!sec?.classList.contains('collapsed')) return;
+  const h = [...sec.children].find(el => el.tagName === 'H3');
+  const key = sec.id || h?.textContent.trim();
+  sec.querySelector('.section-body')?.classList.remove('hidden');
+  sec.classList.remove('collapsed');
+  if (key) { collapsedSections.delete(key); saveCollapsedSections(); }
+}
+
+/* ---------- 图库 ---------- */
+let galleryScope = 'private';
+let galleryLoadToken = 0;
+
+const activeGalleryScope = () => (isAdmin() && galleryScope === 'shared' ? 'shared' : 'private');
+
+function formatBytes(n) {
+  if (!n) return '0 B';
+  if (n < 1024) return `${n} B`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+  return `${(n / 1024 / 1024).toFixed(1)} MB`;
+}
+
+function formatDate(ts) {
+  if (!ts) return '';
+  const d = new Date(ts);
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+}
+
+async function loadGallery(scope = activeGalleryScope()) {
+  const grid = $('#gallery-grid');
+  if (!grid) return;
+  galleryScope = activeGalleryScope() === 'shared' || scope === 'shared' ? 'shared' : 'private';
+  const token = ++galleryLoadToken;
+  grid.innerHTML = '<p class="hint-text">加载中…</p>';
+  const hint = $('#gallery-hint');
+  if (hint) hint.textContent = '';
+  try {
+    const r = await api('/api/images' + (galleryScope === 'shared' ? '?scope=shared' : ''));
+    if (token !== galleryLoadToken || !$('#gallery-grid')) return;
+    if (r.warning && hint) hint.textContent = 'RustFS 读取失败：' + r.warning;
+    renderGallery(r.images || []);
+  } catch (e) {
+    if (token !== galleryLoadToken) return;
+    grid.innerHTML = `<p class="hint-text">加载失败：${esc(e.message)}</p>`;
+  }
+}
+
+function renderGallery(images) {
+  const grid = $('#gallery-grid');
+  if (!images.length) {
+    grid.innerHTML = '<p class="hint-text">还没有上传图片，点击上方按钮上传</p>';
+    return;
+  }
+  grid.innerHTML = images.map(img => `
+    <div class="gallery-item">
+      <img src="${esc(img.path)}" alt="${esc(img.name)}" loading="lazy" data-view="${esc(img.path)}">
+      <button class="gallery-del" type="button" data-del="${esc(img.path)}" title="删除图片">删除</button>
+      <span class="gallery-meta"><span>${formatBytes(img.size)}</span><span>${formatDate(img.updatedAt)}</span></span>
+    </div>`).join('');
+  $$('.gallery-item img', grid).forEach(el => { el.onclick = () => previewImage(el.dataset.view); });
+  $$('.gallery-del', grid).forEach(btn => { btn.onclick = () => deleteGalleryImage(btn.dataset.del); });
+}
+
+function previewImage(path) {
+  const { close } = openModal(`
+    <h3>查看图片</h3>
+    <div class="gallery-preview"><img src="${esc(path)}" alt=""></div>
+    <div class="form-actions"><button class="btn" data-x="ok">关闭</button></div>`);
+  $('.modal [data-x="ok"]').onclick = close;
+}
+
+function imageUsageCount(scope, imgPath) {
+  const doc = scope === 'shared' ? shared?.doc : data;
+  if (!doc) return 0;
+  let count = (doc.bookmarks || []).filter(b => b.icon === imgPath).length;
+  if (scope !== 'shared' && data.settings.background.type === 'image' && data.settings.background.value === imgPath) count++;
+  return count;
+}
+
+function clearImageReferences(scope, imgPath) {
+  const doc = scope === 'shared' ? shared.doc : data;
+  let changed = false;
+  (doc.bookmarks || []).forEach(b => { if (b.icon === imgPath) { b.icon = ''; changed = true; } });
+  if (scope !== 'shared' && data.settings.background.type === 'image' && data.settings.background.value === imgPath) {
+    data.settings.background.type = 'default';
+    data.settings.background.value = '';
+    changed = true;
+    applyBackground();
+    renderBgConfig();
+  }
+  if (!changed) return;
+  if (scope === 'shared') saveShared(); else saveData();
+  renderGroups();
+}
+
+function deleteGalleryImage(imgPath) {
+  const scope = activeGalleryScope();
+  const used = imageUsageCount(scope, imgPath);
+  const body = used
+    ? `该图片正被 <b>${used}</b> 处使用，删除后将回退为自动图标 / 默认背景。确定删除吗？`
+    : '删除后无法恢复，确定删除该图片吗？';
+  confirmModal('删除图片', body, '删除', async () => {
+    try {
+      await api('/api/images', { method: 'DELETE', body: { path: imgPath } });
+      clearImageReferences(scope, imgPath);
+      toast('图片已删除');
+      loadGallery(scope);
+    } catch (e) {
+      toast('删除失败：' + e.message);
+    }
+  });
 }
 
 function renderDrawer() {
@@ -1302,6 +1455,21 @@ function renderDrawer() {
         <div class="set-row"><span>重置</span><button class="btn danger" id="btn-reset">恢复初始数据</button></div>
       </section>
 
+      <section id="sec-gallery">
+        <h3>图库</h3>
+        <p class="hint-text" style="margin-bottom:10px">管理上传过的图片：点击缩略图查看，可直接用于背景或网址图标。</p>
+        <div class="gallery-toolbar">
+          ${isAdmin() ? `<div class="seg" id="gallery-scope">
+            <button type="button" data-scope="private" class="${galleryScope === 'shared' ? '' : 'active'}">我的图片</button>
+            <button type="button" data-scope="shared" class="${galleryScope === 'shared' ? 'active' : ''}">共享图片</button>
+          </div>` : '<span class="hint-text">我的图片</span>'}
+          <button class="btn ghost mini" id="gallery-upload" type="button">上传图片</button>
+        </div>
+        <input type="file" id="gallery-file" accept="image/png,image/jpeg,image/webp,image/gif" class="hidden">
+        <div id="gallery-hint" class="hint-text"></div>
+        <div id="gallery-grid" class="gallery-grid"><p class="hint-text">加载中…</p></div>
+      </section>
+
       ${isAdmin() ? `
       <section id="sec-users">
         <h3>用户管理（管理员）</h3>
@@ -1345,6 +1513,7 @@ function renderDrawer() {
   bindDrawerEvents();
   renderBgConfig();
   renderEngineList();
+  setupCollapsibleSections();
 }
 
 /* ---------- 对象存储（RustFS） ---------- */
@@ -1420,6 +1589,7 @@ function bindDrawerEvents() {
     const btn = e.target.closest('button[data-v]');
     if (!btn) return;
     const key = seg.dataset.set, v = btn.dataset.v;
+    if (!key) return;
     if (key === 'theme') { s.theme = v; applyTheme(); }
     if (key === 'cardSize') { s.cardSize = v; applyCardSize(); }
     if (key === 'viewMode') { s.viewMode = v; renderHeader(); }
@@ -1484,6 +1654,37 @@ function bindDrawerEvents() {
   $('#btn-logout').onclick = logout;
   $('#btn-manage-users')?.addEventListener('click', () => { closeSettings(); openUserManager(); });
   $('#btn-add-shared-group')?.addEventListener('click', () => groupModal(null, 'shared'));
+
+  // 图库
+  $$('#gallery-scope button').forEach(btn => btn.addEventListener('click', () => {
+    galleryScope = btn.dataset.scope === 'shared' ? 'shared' : 'private';
+    $$('#gallery-scope button').forEach(b => b.classList.toggle('active', b === btn));
+    loadGallery(galleryScope);
+  }));
+  $('#gallery-upload')?.addEventListener('click', () => $('#gallery-file').click());
+  $('#gallery-file')?.addEventListener('change', e => {
+    const file = e.target.files[0];
+    e.target.value = '';
+    if (!file) return;
+    if (file.size > 8 * 1024 * 1024) { toast('图片超过 8MB，请压缩后再试'); return; }
+    const scope = activeGalleryScope();
+    const reader = new FileReader();
+    reader.onload = async () => {
+      try {
+        await api('/api/upload', {
+          method: 'POST',
+          body: { kind: 'icon', filename: file.name, dataBase64: reader.result, shared: scope === 'shared' },
+        });
+        toast('图片已上传');
+        loadGallery(scope);
+      } catch (err) {
+        toast('上传失败：' + err.message);
+      }
+    };
+    reader.readAsDataURL(file);
+  });
+  if ($('#sec-gallery')) loadGallery(activeGalleryScope());
+
   $('#rs-save')?.addEventListener('click', saveStorageSettings);
   $('#rs-test')?.addEventListener('click', testStorageConnection);
   if (isAdmin()) loadStorageSettings();
@@ -1767,6 +1968,7 @@ function helpModal() {
       <li><b>网址</b>：悬停卡片出现编辑/删除；删除支持 5 秒撤销；内网地址自动标「内网」角标</li>
       <li><b>公网 / 内网</b>：顶部切换打开模式；网址可同时保存公网和内网地址，两者都填时按模式打开，只填一个时始终打开该地址</li>
       <li><b>图标</b>：默认自动抓取网站 favicon；编辑网址时可填写图标 URL 或上传图片，也可随时切回自动图标</li>
+      <li><b>图库</b>：设置 → 图库可查看、上传和删除已上传的图片；管理员可切换管理共享图片，删除被引用的图片时会提示并回退为自动图标 / 默认背景</li>
       <li><b>共享站点</b>：标记「共享」的分组所有人可见（含未登录访客），由管理员统一维护；其余为个人私有收藏，仅自己可见。管理员编辑网址时可在共享与私有分组间移动</li>
       <li><b>用户管理（管理员）</b>：右上角账号菜单 → 用户管理，可新建用户、禁用/启用、设置管理员、重置密码或删除账号</li>
       <li><b>多设备</b>：数据保存在服务端，其他设备登录同一账号自动同步</li>
