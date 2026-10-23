@@ -142,6 +142,7 @@ function normalizeSharedDoc(doc) {
 /** 宽容合并，保证旧版本/导入数据字段完整 */
 function normalizeDoc(doc, ensureDefaultGroup = true) {
   doc.groups = Array.isArray(doc.groups) ? doc.groups : [];
+  doc.groupOrder = Array.isArray(doc.groupOrder) ? doc.groupOrder.filter(id => typeof id === 'string') : [];
   normalizeBookmarks(doc);
   if (!Array.isArray(doc.engines) || !doc.engines.length) doc.engines = defaultEngines();
   doc.settings = { ...defaultSettings(), ...(doc.settings || {}) };
@@ -589,7 +590,7 @@ function groupBookmarks(gid) {
   return bookmarksOf(src).filter(b => b.groupId === gid).sort((a, b) => a.order - b.order);
 }
 
-/** 共享分组在前、私有分组在后 */
+/** 共享与私有分组统一排序：优先按用户自定义的 groupOrder，未记录的分组按“共享在前、各自 order”追加 */
 function allGroups() {
   const out = [];
   if (shared) {
@@ -598,7 +599,12 @@ function allGroups() {
   }
   [...data.groups].sort((a, b) => a.order - b.order)
     .forEach(g => out.push({ g, src: 'private' }));
-  return out;
+  const pos = new Map((data.groupOrder || []).map((id, i) => [id, i]));
+  const rank = item => pos.has(item.g.id) ? pos.get(item.g.id) : Infinity;
+  return out.sort((a, b) => {
+    const ra = rank(a), rb = rank(b);
+    return ra === rb ? 0 : (ra < rb ? -1 : 1);
+  });
 }
 
 function allBookmarks() {
@@ -1105,7 +1111,7 @@ function initDnd() {
       }
     } else if (dragCtx.type === 'group') {
       const section = e.target.closest('.group-section');
-      if (section && section.dataset.groupId !== dragCtx.id && (section.dataset.src || 'private') === dragCtx.src) {
+      if (section && section.dataset.groupId !== dragCtx.id) {
         const r = section.getBoundingClientRect();
         const before = (e.clientY - r.top) < r.height / 2;
         section.classList.add(before ? 'drag-over-before' : 'drag-over-after');
@@ -1137,17 +1143,23 @@ function initDnd() {
       if (moved) bm.updatedAt = Date.now();
     } else if (dragCtx.type === 'group') {
       const section = e.target.closest('.group-section');
-      if (!section || section.dataset.groupId === dragCtx.id || (section.dataset.src || 'private') !== dragCtx.src) return;
-      const list = [...doc.groups].sort((a, b) => a.order - b.order);
-      const movedGroup = list.find(g => g.id === dragCtx.id);
-      const target = list.find(g => g.id === section.dataset.groupId);
+      if (!section || section.dataset.groupId === dragCtx.id) return;
+      const list = allGroups();
+      const movedGroup = list.find(x => x.g.id === dragCtx.id);
+      const target = list.find(x => x.g.id === section.dataset.groupId);
+      if (!movedGroup || !target) return;
       list.splice(list.indexOf(movedGroup), 1);
       list.splice(list.indexOf(target) + (section.dataset.dropPos === 'after' ? 1 : 0), 0, movedGroup);
-      list.forEach((g, i) => g.order = i);
+      data.groupOrder = list.map(x => x.g.id);
+      if (dragCtx.src === 'shared') {
+        // 共享分组自身的顺序仍写回共享文档，供其他未自定义顺序的用户使用
+        list.filter(x => x.src === 'shared').forEach((x, i) => { x.g.order = i; });
+        saveShared();
+      }
       moved = true;
     }
     if (!moved) return;
-    if (dragCtx.src === 'shared') saveShared(); else saveData();
+    saveData();
     renderGroups();
   });
 }
@@ -1630,7 +1642,7 @@ function helpModal() {
     <ul class="help-list">
       <li><b>搜索框</b>：回车用当前引擎搜索；输入时自动匹配收藏网址可直接打开；前缀切引擎：<b>g 天气</b>（Google）、<b>bd 天气</b>（百度）；快捷键 <b>/</b> 聚焦</li>
       <li><b>网格 / 列表</b>：右上角按钮切换；列表模式下分组内容超出一屏设定比例时该分组<b>自动切网格</b>（设置中可调）</li>
-      <li><b>拖拽排序</b>：拖动卡片调整顺序、跨分组移动；拖动分组左侧 ⋮⋮ 手柄调整分组顺序</li>
+      <li><b>拖拽排序</b>：拖动卡片调整顺序、跨分组移动；拖动分组左侧 ⋮⋮ 手柄调整分组顺序（共享与私有分组可自由混排）</li>
       <li><b>分组</b>：眼睛 = 隐藏/显示组内网址；箭头 = 折叠；⋯ = 重命名/删除/新建</li>
       <li><b>网址</b>：悬停卡片出现编辑/删除；删除支持 5 秒撤销；内网地址自动标「内网」角标</li>
       <li><b>公网 / 内网</b>：顶部切换打开模式；网址可同时保存公网和内网地址，两者都填时按模式打开，只填一个时始终打开该地址</li>
