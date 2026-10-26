@@ -95,6 +95,7 @@ web/               前端（原生 ES Module，无构建步骤）
   js/api.js        fetch 封装
   js/app.js        主逻辑（渲染、拖拽、同步、设置）
 docs/需求文档.md    PRD（含已确认决策）
+docs/开发文档.md    维护开发文档（架构、API、数据模型、改法、踩坑）
 prototype/         前期交互原型（供对照）
 tests/             API 冒烟测试 + WebDriver 端到端测试
 ```
