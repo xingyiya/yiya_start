@@ -1069,6 +1069,7 @@ function doSearch(raw) {
   }
   const url = engine.urlTemplate.replace('%s', encodeURIComponent(keyword));
   closeAllDropdowns();
+  $('#search-input').value = '';
   if (data.settings.openInNewTab) window.open(url, '_blank'); else location.href = url;
 }
 
