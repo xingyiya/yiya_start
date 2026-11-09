@@ -256,7 +256,7 @@ export const miscRoutes = {
    */
   async 'POST /api/upload'(req, res, { user }) {
     const { kind, filename = '', dataBase64 = '', shared = false } = await readJson(req, 12 * 1024 * 1024);
-    if (kind !== 'background' && kind !== 'icon') return sendJson(res, 400, { error: '不支持的上传类型' });
+    if (kind !== 'background' && kind !== 'icon' && kind !== 'avatar') return sendJson(res, 400, { error: '不支持的上传类型' });
     if (shared && user.role !== 'admin') return sendJson(res, 403, { error: '仅管理员可上传共享图标' });
     const m = dataBase64.match(/^data:image\/(png|jpe?g|webp|gif);base64,(.+)$/s);
     if (!m) return sendJson(res, 400, { error: '仅支持 png/jpg/webp/gif 图片' });

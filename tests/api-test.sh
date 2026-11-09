@@ -61,6 +61,13 @@ check "他人访问上传文件被 403" "$CODE" "403"
 CODE=$(curl -s -o /dev/null -w "%{http_code}" "$BASE$UP_PATH")
 check "未登录访问上传文件被 401" "$CODE" "401"
 
+# 头像上传（kind=avatar）与私有读取
+R=$(curl -s -b $JAR_A -X POST $BASE/api/upload -H 'Content-Type: application/json' -d "{\"kind\":\"avatar\",\"filename\":\"av.png\",\"dataBase64\":\"$PNG_B64\"}")
+AV_PATH=$(echo $R | grep -o '/uploads/[^"]*')
+[ -n "$AV_PATH" ] && ok "上传头像图成功: $AV_PATH" || bad "上传头像" "$R"
+CODE=$(curl -s -o /dev/null -w "%{http_code}" -b $JAR_A "$BASE$AV_PATH")
+check "本人可读取头像图" "$CODE" "200"
+
 echo "== 5. 共享站点 =="
 R=$(curl -s "$BASE/api/shared")
 check "未登录可读取共享站点" "$(echo $R | grep -o '"canEdit":false')" '"canEdit":false'

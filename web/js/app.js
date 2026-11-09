@@ -78,6 +78,7 @@ function defaultSettings() {
     showRecentGroup: false,
     cardSize: 'medium',
     networkMode: 'public',
+    avatar: '',
   };
 }
 
@@ -567,8 +568,13 @@ function renderHeader() {
   $('#add-bookmark-btn').classList.toggle('hidden', !currentUser);
   $('#settings-btn').classList.toggle('hidden', !currentUser);
   $('#user-menu-users').classList.toggle('hidden', !isAdmin());
-  $('#user-btn').textContent = currentUser ? currentUser.username[0].toUpperCase() : '登录';
-  $('#user-btn').classList.toggle('guest', !currentUser);
+  const btn = $('#user-btn');
+  const avatar = currentUser ? (data.settings.avatar || '') : '';
+  btn.classList.toggle('guest', !currentUser);
+  btn.classList.toggle('has-avatar', !!avatar);
+  btn.title = currentUser ? currentUser.username : '登录 / 注册';
+  if (avatar) btn.innerHTML = `<img src="${esc(avatar)}" alt="头像">`;
+  else btn.innerHTML = currentUser ? currentUser.username[0].toUpperCase() : '登录';
 }
 
 /* ================= 自动切换（F6 核心规则） ================= */
@@ -881,6 +887,7 @@ function bookmarkModal(b, presetGroupId, presetSrc) {
           <input type="text" id="bm-icon-url" placeholder="自定义图标 URL，或点击下方上传图片" value="${isEdit ? esc(b.icon || '') : ''}">
           <div class="icon-pick-btns">
             <button class="btn ghost mini" id="bm-icon-upload" type="button">上传图片</button>
+            <button class="btn ghost mini" id="bm-icon-gallery" type="button">从图库选择</button>
             <button class="btn ghost mini" id="bm-icon-auto" type="button">使用自动图标</button>
           </div>
         </div>
@@ -954,6 +961,16 @@ function bookmarkModal(b, presetGroupId, presetSrc) {
       } catch (err) { toast('上传失败：' + err.message); }
     };
     reader.readAsDataURL(file);
+  });
+
+  // 从图库选择已上传的图片作为图标
+  $('#bm-icon-gallery').addEventListener('click', () => {
+    const isSharedGroup = isSharedGroupId($('#bm-group').value);
+    openIconPicker(isSharedGroup, path => {
+      $('#bm-icon-url').value = path;
+      updatePreview();
+      toast('已选择图标，保存后生效');
+    });
   });
 
   // 清空自定义图标并强制刷新服务端 favicon 缓存
@@ -1373,7 +1390,10 @@ function imageUsageCount(scope, imgPath) {
   const doc = scope === 'shared' ? shared?.doc : data;
   if (!doc) return 0;
   let count = (doc.bookmarks || []).filter(b => b.icon === imgPath).length;
-  if (scope !== 'shared' && data.settings.background.type === 'image' && data.settings.background.value === imgPath) count++;
+  if (scope !== 'shared') {
+    if (data.settings.background.type === 'image' && data.settings.background.value === imgPath) count++;
+    if (data.settings.avatar === imgPath) count++;
+  }
   return count;
 }
 
@@ -1381,12 +1401,19 @@ function clearImageReferences(scope, imgPath) {
   const doc = scope === 'shared' ? shared.doc : data;
   let changed = false;
   (doc.bookmarks || []).forEach(b => { if (b.icon === imgPath) { b.icon = ''; changed = true; } });
-  if (scope !== 'shared' && data.settings.background.type === 'image' && data.settings.background.value === imgPath) {
-    data.settings.background.type = 'default';
-    data.settings.background.value = '';
-    changed = true;
-    applyBackground();
-    renderBgConfig();
+  if (scope !== 'shared') {
+    if (data.settings.background.type === 'image' && data.settings.background.value === imgPath) {
+      data.settings.background.type = 'default';
+      data.settings.background.value = '';
+      changed = true;
+      applyBackground();
+      renderBgConfig();
+    }
+    if (data.settings.avatar === imgPath) {
+      data.settings.avatar = '';
+      changed = true;
+      renderHeader();
+    }
   }
   if (!changed) return;
   if (scope === 'shared') saveShared(); else saveData();
@@ -1397,7 +1424,7 @@ function deleteGalleryImage(imgPath) {
   const scope = activeGalleryScope();
   const used = imageUsageCount(scope, imgPath);
   const body = used
-    ? `该图片正被 <b>${used}</b> 处使用，删除后将回退为自动图标 / 默认背景。确定删除吗？`
+    ? `该图片正被 <b>${used}</b> 处使用，删除后将回退为自动图标 / 默认背景 / 移除头像。确定删除吗？`
     : '删除后无法恢复，确定删除该图片吗？';
   confirmModal('删除图片', body, '删除', async () => {
     try {
@@ -1409,6 +1436,53 @@ function deleteGalleryImage(imgPath) {
       toast('删除失败：' + e.message);
     }
   });
+}
+
+/** 从已上传图片中选择网址图标（图库选择器） */
+function openIconPicker(presetShared, onPick) {
+  const admin = isAdmin();
+  let scope = admin && presetShared ? 'shared' : 'private';
+  const { overlay, close } = openModal(`
+    <h3>从图库选择图标</h3>
+    ${admin ? `<div class="seg gallery-scope" style="margin-bottom:10px">
+      <button type="button" data-scope="private" class="${scope === 'private' ? 'active' : ''}">我的图片</button>
+      <button type="button" data-scope="shared" class="${scope === 'shared' ? 'active' : ''}">共享图片</button>
+    </div>` : ''}
+    ${presetShared ? '<p class="hint-text" style="margin-bottom:10px">共享网址建议选择「共享图片」，未登录访客才能看到图标。</p>' : ''}
+    <div id="ip-grid" class="icon-picker-grid"><p class="hint-text">加载中…</p></div>
+    <div class="form-actions"><button class="btn ghost" data-x="cancel">取消</button></div>`);
+  const grid = overlay.querySelector('#ip-grid');
+  const scopeBtns = overlay.querySelectorAll('.gallery-scope button');
+
+  const load = async () => {
+    grid.innerHTML = '<p class="hint-text">加载中…</p>';
+    try {
+      const r = await api('/api/images' + (scope === 'shared' ? '?scope=shared' : ''));
+      const images = r.images || [];
+      if (!images.length) {
+        grid.innerHTML = '<p class="hint-text">还没有上传图片：可在设置 → 图库上传，或在本弹窗点「上传图片」。</p>';
+        return;
+      }
+      grid.innerHTML = images.map(img => `
+        <div class="gallery-item pick" data-path="${esc(img.path)}">
+          <img src="${esc(img.path)}" alt="${esc(img.name)}" loading="lazy">
+          <span class="gallery-meta"><span>${esc(img.name)}</span></span>
+        </div>`).join('');
+      grid.querySelectorAll('.gallery-item.pick').forEach(el => {
+        el.onclick = () => { onPick(el.dataset.path); close(); };
+      });
+    } catch (e) {
+      grid.innerHTML = `<p class="hint-text">加载失败：${esc(e.message)}</p>`;
+    }
+  };
+
+  scopeBtns.forEach(btn => btn.addEventListener('click', () => {
+    scope = btn.dataset.scope === 'shared' ? 'shared' : 'private';
+    scopeBtns.forEach(b => b.classList.toggle('active', b === btn));
+    load();
+  }));
+  overlay.querySelector('[data-x="cancel"]').onclick = close;
+  load();
 }
 
 function renderDrawer() {
@@ -1548,8 +1622,18 @@ function renderDrawer() {
 
       <section>
         <h3>账号（${esc(currentUser.username)}${currentUser.role === 'admin' ? ' · 管理员' : ''}）</h3>
+        <div class="set-row"><span>头像</span>
+          <span class="avatar-pick">
+            <span id="avatar-preview" class="avatar-circle">${s.avatar ? `<img src="${esc(s.avatar)}" alt="头像">` : esc((currentUser.username[0] || '?').toUpperCase())}</span>
+            <span class="avatar-btns">
+              <button class="btn ghost mini" id="avatar-upload" type="button">上传</button>
+              <button class="btn ghost mini" id="avatar-remove" type="button" ${s.avatar ? '' : 'disabled'}>移除</button>
+            </span>
+          </span>
+        </div>
         <div class="set-row"><span>安全</span><button class="btn ghost" id="btn-chpwd">修改密码</button></div>
         <div class="set-row"><span>会话</span><button class="btn danger" id="btn-logout">退出登录</button></div>
+        <input type="file" id="avatar-file" accept="image/png,image/jpeg,image/webp,image/gif" class="hidden">
       </section>
     </div>`;
 
@@ -1696,6 +1780,28 @@ function bindDrawerEvents() {
   });
   $('#btn-chpwd').onclick = changePwdModal;
   $('#btn-logout').onclick = logout;
+
+  // 头像：上传 / 移除（路径存 settings.avatar，随文档多端同步）
+  $('#avatar-upload')?.addEventListener('click', () => $('#avatar-file').click());
+  $('#avatar-file')?.addEventListener('change', e => {
+    const file = e.target.files[0];
+    e.target.value = '';
+    if (!file) return;
+    if (file.size > 2 * 1024 * 1024) { toast('头像图片请控制在 2MB 以内'); return; }
+    const reader = new FileReader();
+    reader.onload = async () => {
+      try {
+        const r = await api('/api/upload', { method: 'POST', body: { kind: 'avatar', filename: file.name, dataBase64: reader.result } });
+        s.avatar = r.path;
+        saveData(); renderHeader(); renderDrawer(); toast('头像已更新');
+      } catch (err) { toast('上传失败：' + err.message); }
+    };
+    reader.readAsDataURL(file);
+  });
+  $('#avatar-remove')?.addEventListener('click', () => {
+    s.avatar = '';
+    saveData(); renderHeader(); renderDrawer(); toast('头像已移除');
+  });
   $('#btn-manage-users')?.addEventListener('click', () => { closeSettings(); openUserManager(); });
   $('#btn-add-shared-group')?.addEventListener('click', () => groupModal(null, 'shared'));
 
@@ -2011,8 +2117,9 @@ function helpModal() {
       <li><b>分组</b>：眼睛 = 隐藏/显示组内网址；箭头 = 折叠；⋯ = 重命名/删除/新建</li>
       <li><b>网址</b>：右键卡片可打开指定公网/内网地址、编辑或删除；删除支持 5 秒撤销；内网地址自动标「内网」角标</li>
       <li><b>公网 / 内网</b>：顶部切换打开模式；网址可同时保存公网和内网地址，两者都填时按模式打开，只填一个时始终打开该地址</li>
-      <li><b>图标</b>：默认自动抓取网站 favicon；编辑网址时可填写图标 URL 或上传图片，也可随时切回自动图标</li>
-      <li><b>图库</b>：设置 → 图库可查看、上传和删除已上传的图片；管理员可切换管理共享图片，删除被引用的图片时会提示并回退为自动图标 / 默认背景</li>
+      <li><b>图标</b>：默认自动抓取网站 favicon；编辑网址时可填写图标 URL、上传图片，或从图库选择已上传的图片，也可随时切回自动图标</li>
+      <li><b>图库</b>：设置 → 图库可查看、上传和删除已上传的图片；添加网址时可从中直接选用图标；管理员可切换管理共享图片，删除被引用的图片时会提示并回退为自动图标 / 默认背景 / 移除头像</li>
+      <li><b>头像</b>：设置 → 账号可上传 / 更换 / 移除自定义头像，随账号数据多端同步</li>
       <li><b>共享站点</b>：标记「共享」的分组所有人可见（含未登录访客），由管理员统一维护；其余为个人私有收藏，仅自己可见。管理员编辑网址时可在共享与私有分组间移动</li>
       <li><b>用户管理（管理员）</b>：右上角账号菜单 → 用户管理，可新建用户、禁用/启用、设置管理员、重置密码或删除账号</li>
       <li><b>多设备</b>：数据保存在服务端，其他设备登录同一账号自动同步</li>

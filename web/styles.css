@@ -149,8 +149,24 @@ select option { background: var(--card-solid); color: var(--text); }
   width: 38px; height: 38px; border-radius: 50%;
   background: linear-gradient(135deg, var(--accent), #9b59ff);
   color: #fff; font-weight: 700; font-size: 15px;
+  padding: 0; overflow: hidden;
+  display: flex; align-items: center; justify-content: center;
 }
+#user-btn.has-avatar { background: none; }
+#user-btn.has-avatar img { width: 100%; height: 100%; object-fit: cover; display: block; }
 #user-btn.guest { width: auto; padding: 0 15px; border-radius: 999px; font-size: 13px; font-weight: 600; }
+
+/* ---------- 账号头像 ---------- */
+.avatar-pick { display: flex; align-items: center; gap: 10px; }
+.avatar-circle {
+  width: 44px; height: 44px; border-radius: 50%; overflow: hidden; flex: none;
+  display: flex; align-items: center; justify-content: center;
+  background: linear-gradient(135deg, var(--accent), #9b59ff);
+  color: #fff; font-weight: 700; font-size: 17px;
+  border: 2px solid var(--border);
+}
+.avatar-circle img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.avatar-btns { display: flex; gap: 6px; }
 
 /* ---------- 下拉菜单 ---------- */
 .dropdown {
@@ -380,6 +396,17 @@ body[data-bg-tone="light"] .guest-empty { color: rgba(29, 36, 51, .8); backgroun
 }
 .gallery-preview { display: flex; justify-content: center; margin: 4px 0 14px; }
 .gallery-preview img { max-width: 100%; max-height: 60vh; border-radius: 10px; }
+
+/* 图库图标选择器（收藏弹窗） */
+.icon-picker-grid {
+  display: grid; grid-template-columns: repeat(auto-fill, minmax(72px, 1fr));
+  gap: 8px; margin: 6px 0 4px; max-height: 46vh; overflow-y: auto;
+}
+.icon-picker-grid .gallery-item { cursor: pointer; transition: border-color .15s; }
+.icon-picker-grid .gallery-item:hover { border-color: var(--accent); }
+.icon-picker-grid .gallery-item.pick img { padding: 6px; }
+.icon-picker-grid .gallery-meta { font-size: 10px; }
+.icon-picker-grid .gallery-meta span { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
 /* 引擎管理 */
 .engine-row {

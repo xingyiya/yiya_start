@@ -22,6 +22,7 @@ export function starterDoc() {
       showRecentGroup: false,
       cardSize: 'medium',
       networkMode: 'public',
+      avatar: '',
     },
     groups: [
       { id: 'g_default', name: '默认分组', order: 0, hidden: false, collapsed: false, isPrivate: false },
