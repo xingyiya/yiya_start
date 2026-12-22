@@ -125,7 +125,28 @@ check "管理员可删除用户" "$(echo $R | grep -o '"ok":true')" '"ok":true'
 R=$(curl -s -b $JAR_A "$BASE/api/admin/users")
 echo $R | grep -q '"username":"dave"' && bad "删除后用户列表" "仍存在 dave" || ok "删除后用户列表中不再存在"
 
-echo "== 7. 其他 =="
+echo "== 7. 服务监控（Uptime Kuma）=="
+R=$(curl -s -b $JAR_A "$BASE/api/admin/kuma")
+check "管理员可读取监控配置" "$(echo $R | grep -o '"enabled":false')" '"enabled":false'
+check "默认监控配置状态页列表为空" "$(echo $R | grep -o '"pages":\[\]')" '"pages":[]'
+CODE=$(curl -s -o /dev/null -w "%{http_code}" -b $JAR_B "$BASE/api/admin/kuma")
+check "普通用户不能读取监控配置" "$CODE" "403"
+CODE=$(curl -s -o /dev/null -w "%{http_code}" -b $JAR_B -X PUT "$BASE/api/admin/kuma" -H 'Content-Type: application/json' -d '{"enabled":true,"url":"http://127.0.0.1:1","slug":"default"}')
+check "普通用户不能修改监控配置" "$CODE" "403"
+CODE=$(curl -s -o /dev/null -w "%{http_code}" -b $JAR_A "$BASE/api/kuma")
+check "未启用监控时 /api/kuma 返回 400" "$CODE" "400"
+CODE=$(curl -s -o /dev/null -w "%{http_code}" -b $JAR_A -X PUT "$BASE/api/admin/kuma" -H 'Content-Type: application/json' -d '{"enabled":true,"url":"ftp://bad","slug":"default"}')
+check "监控地址协议校验" "$CODE" "400"
+CODE=$(curl -s -o /dev/null -w "%{http_code}" -b $JAR_A -X PUT "$BASE/api/admin/kuma" -H 'Content-Type: application/json' -d '{"enabled":true,"url":"http://127.0.0.1:1","pages":["a/b"]}')
+check "状态页 Slug 校验" "$CODE" "400"
+CODE=$(curl -s -o /dev/null -w "%{http_code}" -b $JAR_A -X PUT "$BASE/api/admin/kuma/icons" -H 'Content-Type: application/json' -d '{"monitorId":"1","icon":"javascript:alert(1)"}')
+check "监控图标协议校验" "$CODE" "400"
+CODE=$(curl -s -o /dev/null -w "%{http_code}" -b $JAR_B -X PUT "$BASE/api/admin/kuma/icons" -H 'Content-Type: application/json' -d '{"monitorId":"1","icon":""}')
+check "普通用户不能修改监控图标" "$CODE" "403"
+CODE=$(curl -s -o /dev/null -w "%{http_code}" "$BASE/api/kuma")
+check "未登录不能读取监控状态" "$CODE" "401"
+
+echo "== 8. 其他 =="
 CODE=$(curl -s -o /dev/null -w "%{http_code}" -b $JAR_A "$BASE/api/favicon?url=http://nonexistent-host-12345.invalid")
 check "favicon 抓取失败返回 404（前端回退字母图标）" "$CODE" "404"
 CODE=$(curl -s -o /dev/null -w "%{http_code}" "$BASE/js/app.js")

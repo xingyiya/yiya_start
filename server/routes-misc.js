@@ -17,6 +17,7 @@ const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML,
 const COMMON_ICON_PATHS = ['/favicon.png', '/favicon.svg', '/apple-touch-icon.png', '/public/favicon.png', '/assets/favicon.png', '/static/favicon.png'];
 // 缓存键版本：抓取策略升级后强制重新尝试，避免旧的失败缓存影响
 const FAVICON_CACHE_VERSION = 'v2:';
+const faviconInflight = new Map(); // 同一 host 的抓取只跑一份，key 与缓存键相同
 
 function extOf(filename = '') {
   const m = filename.toLowerCase().match(/\.([a-z0-9]+)$/);
@@ -142,8 +143,41 @@ async function manifestIconCandidates(html, pageUrl) {
     .filter(Boolean);
 }
 
+/** 读取 favicon 缓存状态：fresh（可用）/ stale（过期但文件还在）/ failed（失败且未过期）/ miss / invalid */
+function faviconCacheState(target) {
+  let url;
+  try { url = new URL(target); } catch { return { state: 'invalid' }; }
+  if (url.protocol !== 'http:' && url.protocol !== 'https:') return { state: 'invalid' };
+  const cacheKey = FAVICON_CACHE_VERSION + url.host; // host 含端口，内网地址各自独立缓存
+  const cached = db.prepare('SELECT file, fetched_at FROM favicons WHERE host = ?').get(cacheKey);
+  if (!cached) return { state: 'miss', cacheKey };
+  if (!cached.file) return { state: now() - cached.fetched_at < FAVICON_FAIL_TTL ? 'failed' : 'miss', cacheKey };
+  if (!existsSync(path.join(FAVICON_DIR, cached.file))) return { state: 'miss', cacheKey };
+  return { state: now() - cached.fetched_at < FAVICON_TTL ? 'fresh' : 'stale', cacheKey, file: cached.file };
+}
+
 /** 从缓存或源站获取 favicon；返回 { file } 或 null */
 async function resolveFavicon(target, { refresh = false } = {}) {
+  let url;
+  try { url = new URL(target); } catch { return null; }
+  if (url.protocol !== 'http:' && url.protocol !== 'https:') return null;
+  const cacheKey = FAVICON_CACHE_VERSION + url.host;
+
+  // 并发请求/后台重试命中同一 host 时共享同一次抓取，避免重复外发
+  const inflight = faviconInflight.get(cacheKey);
+  if (inflight) return inflight;
+
+  const task = resolveFaviconUncached(target, { refresh });
+  faviconInflight.set(cacheKey, task);
+  try {
+    return await task;
+  } finally {
+    if (faviconInflight.get(cacheKey) === task) faviconInflight.delete(cacheKey);
+  }
+}
+
+/** 从缓存或源站获取 favicon（不做并发合并）；返回 { file } 或 null */
+async function resolveFaviconUncached(target, { refresh = false } = {}) {
   let url;
   try { url = new URL(target); } catch { return null; }
   if (url.protocol !== 'http:' && url.protocol !== 'https:') return null;
@@ -219,11 +253,47 @@ async function resolveFavicon(target, { refresh = false } = {}) {
   return file ? { file } : null;
 }
 
+/**
+ * 后台抓取 favicon 并按候选顺序回退（不阻塞页面请求）。
+ * 成功即止；失败结果会写入缓存，由后续访问或前端重试继续尝试下一个候选。
+ */
+async function resolveFaviconInBackground(targets) {
+  for (const target of targets) {
+    const state = faviconCacheState(target);
+    if (state.state === 'fresh' || state.state === 'failed' || state.state === 'invalid') continue;
+    try {
+      const hit = await resolveFavicon(target);
+      if (hit) return;
+    } catch { /* 单个候选异常不影响后续候选 */ }
+  }
+}
+
+/** 后台调度 favicon 抓取，不向调用方暴露 Promise */
+function prefetchFavicon(targets) {
+  void resolveFaviconInBackground(targets).catch(() => {});
+}
+
+/** 把缓存文件作为图片响应返回（浏览器缓存 7 天） */
+async function sendFavicon(res, file) {
+  const ext = extOf(file);
+  const buf = await readFile(path.join(FAVICON_DIR, file));
+  res.writeHead(200, {
+    'Content-Type': MIME[ext] || 'application/octet-stream',
+    'Content-Length': buf.length,
+    'Cache-Control': 'public, max-age=604800',
+  });
+  res.end(buf);
+}
+
 export const miscRoutes = {
-  /** GET /api/favicon?url=<目标网址>[&url=<备用网址>][&refresh=1] — 返回图标图片，失败 404（前端回退字母图标） */
+  /**
+   * GET /api/favicon?url=<目标网址>[&url=<备用网址>][&refresh=1]
+   * 命中缓存立即返回；未命中时立即 404 并由后台抓取回填缓存（页面加载不被外部抓取拖住）。
+   * refresh=1 是登录用户的手动刷新动作，保持同步等待抓取结果。
+   */
   async 'GET /api/favicon'(req, res, { query, user }) {
     const targets = query.getAll('url').filter(Boolean).slice(0, 4);
-    if (!targets.length) return sendJson(res, 404, { error: 'no favicon' });
+    if (!targets.length) return sendJson(res, 404, { error: 'no favicon' }, { 'Cache-Control': 'no-store' });
     const refresh = query.get('refresh') === '1' && !!user;
     // 未登录访客只允许抓取共享站点中出现过的主机，避免公开的抓取接口被用于探测内网
     let finalTargets = targets;
@@ -232,22 +302,31 @@ export const miscRoutes = {
       finalTargets = targets.filter(target => {
         try { return sharedHosts.has(new URL(target).host); } catch { return false; }
       });
-      if (!finalTargets.length) return sendJson(res, 404, { error: 'no favicon' });
+      if (!finalTargets.length) return sendJson(res, 404, { error: 'no favicon' }, { 'Cache-Control': 'no-store' });
     }
+
+    // 手动刷新需要同步等结果，前端「使用自动图标」按钮依赖它
+    if (refresh) {
+      for (const target of finalTargets) {
+        const hit = await resolveFavicon(target, { refresh: true });
+        if (hit) return sendFavicon(res, hit.file);
+      }
+      return sendJson(res, 404, { error: 'no favicon' }, { 'Cache-Control': 'no-store' });
+    }
+
+    // 有可用缓存立即返回；已过期但有旧图的先回旧图，同时触发后台刷新
     for (const target of finalTargets) {
-      const hit = await resolveFavicon(target, { refresh });
-      if (!hit) continue;
-      const ext = extOf(hit.file);
-      const buf = await readFile(path.join(FAVICON_DIR, hit.file));
-      res.writeHead(200, {
-        'Content-Type': MIME[ext] || 'application/octet-stream',
-        'Content-Length': buf.length,
-        'Cache-Control': 'public, max-age=604800',
-      });
-      res.end(buf);
-      return;
+      const state = faviconCacheState(target);
+      if (state.state === 'fresh') return sendFavicon(res, state.file);
+      if (state.state === 'stale') {
+        prefetchFavicon([target]);
+        return sendFavicon(res, state.file);
+      }
     }
-    sendJson(res, 404, { error: 'no favicon' });
+
+    // 没有可用缓存：不等待外部抓取，立即返回 404，后台按候选顺序抓取并回填缓存
+    prefetchFavicon(finalTargets);
+    return sendJson(res, 404, { error: 'no favicon' }, { 'Cache-Control': 'no-store' });
   },
 
   /**

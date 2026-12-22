@@ -42,6 +42,20 @@ function faviconFor(url, ver) {
   return '/api/favicon?' + qs + (ver ? '&v=' + ver : '');
 }
 
+/** 服务端 favicon 改为后台抓取后首次请求会先返回 404；这里做有限次退避重试，抓取完成即可显示图标 */
+const FAVICON_RETRY_DELAYS = [1200, 2500, 5000, 10000];
+window.__faviconError = img => {
+  img.style.visibility = 'hidden'; // 后台抓取返回 404 重试期间不显示浏览器的裂图图标
+  const tries = Number(img.dataset.favRetry || 0);
+  const base = img.dataset.favBase || '';
+  if (!base || tries >= FAVICON_RETRY_DELAYS.length) { img.remove(); return; }
+  img.dataset.favRetry = String(tries + 1);
+  setTimeout(() => {
+    if (!img.isConnected) return;
+    img.src = `${base}${base.includes('?') ? '&' : '?'}retry=${tries + 1}`;
+  }, FAVICON_RETRY_DELAYS[tries]);
+};
+
 /* ---------- 图标（内联 SVG） ---------- */
 const I = {
   eye: '<svg viewBox="0 0 24 24" width="15" height="15"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7-10-7-10-7z" fill="none" stroke="currentColor" stroke-width="1.8"/><circle cx="12" cy="12" r="3" fill="none" stroke="currentColor" stroke-width="1.8"/></svg>',
@@ -54,6 +68,7 @@ const I = {
   grip: '<svg viewBox="0 0 24 24" width="14" height="14"><circle cx="9" cy="6" r="1.4" fill="currentColor"/><circle cx="15" cy="6" r="1.4" fill="currentColor"/><circle cx="9" cy="12" r="1.4" fill="currentColor"/><circle cx="15" cy="12" r="1.4" fill="currentColor"/><circle cx="9" cy="18" r="1.4" fill="currentColor"/><circle cx="15" cy="18" r="1.4" fill="currentColor"/></svg>',
   grid: '<svg viewBox="0 0 24 24" width="18" height="18"><rect x="3" y="3" width="7" height="7" rx="1.5" fill="none" stroke="currentColor" stroke-width="1.8"/><rect x="14" y="3" width="7" height="7" rx="1.5" fill="none" stroke="currentColor" stroke-width="1.8"/><rect x="3" y="14" width="7" height="7" rx="1.5" fill="none" stroke="currentColor" stroke-width="1.8"/><rect x="14" y="14" width="7" height="7" rx="1.5" fill="none" stroke="currentColor" stroke-width="1.8"/></svg>',
   list: '<svg viewBox="0 0 24 24" width="18" height="18"><path d="M9 6h12M9 12h12M9 18h12" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/><circle cx="4.5" cy="6" r="1.4" fill="currentColor"/><circle cx="4.5" cy="12" r="1.4" fill="currentColor"/><circle cx="4.5" cy="18" r="1.4" fill="currentColor"/></svg>',
+  refresh: '<svg viewBox="0 0 24 24" width="15" height="15"><path d="M20.5 12a8.5 8.5 0 11-2.49-6.01M21 3v5h-5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>',
 };
 
 /* ================= 常量 ================= */
@@ -368,6 +383,7 @@ async function enterApp(user) {
   shared = { doc: normalizeSharedDoc(s.doc), canEdit: !!s.canEdit };
   baseSharedUpdatedAt = s.updatedAt;
   sharedDirty = false;
+  loadKuma(); // 异步加载监控状态，不阻塞首屏
   closeAuth();
   $('#app-view').classList.remove('hidden');
   renderAll();
@@ -540,10 +556,14 @@ function letterIconHtml(name, url, small = false, ver = '', icon = '', badgeUrl 
   const hue = hashHue(name);
   const urls = (Array.isArray(url) ? url : [url]).filter(Boolean);
   const effective = badgeUrl ?? urls[0] ?? '';
-  const fav = icon || (urls.length ? faviconFor(urls, ver) : null);
+  const autoFav = !icon && urls.length > 0;
+  const fav = icon || (autoFav ? faviconFor(urls, ver) : null);
+  const imgAttrs = autoFav
+    ? ` data-fav-base="${esc(fav)}" data-fav-retry="0" loading="lazy" decoding="async" onerror="window.__faviconError(this)"`
+    : ' onerror="this.remove()"';
   return `<span class="letter-icon${small ? ' small' : ''}" style="background:hsl(${hue},55%,48%)">
     <span class="letter">${esc([...name][0] || '?')}</span>
-    ${fav ? `<img src="${esc(fav)}" onload="this.parentElement.classList.add('has-icon')" onerror="this.remove()" alt="">` : ''}
+    ${fav ? `<img src="${esc(fav)}" onload="this.style.visibility='';this.parentElement.classList.add('has-icon')"${imgAttrs} alt="">` : ''}
     ${effective && isInternalUrl(effective) ? '<span class="badge-intranet">内网</span>' : ''}
   </span>`;
 }
@@ -565,7 +585,13 @@ function renderHeader() {
   $('#net-mode-toggle').title = mode === 'intranet'
     ? '当前内网模式：同时配置两种地址时打开内网地址'
     : '当前公网模式：同时配置两种地址时打开公网地址';
-  $('#add-bookmark-btn').classList.toggle('hidden', !currentUser);
+  const kumaView = mainView === 'kuma';
+  $('#main-view-toggle').classList.toggle('hidden', !(kumaState.enabled && currentUser));
+  $$('#main-view-toggle button').forEach(b => b.classList.toggle('active', b.dataset.view === mainView));
+  $('#net-mode-toggle').classList.toggle('hidden', kumaView);
+  $('#view-toggle').classList.toggle('hidden', kumaView);
+  $('#add-bookmark-btn').classList.toggle('hidden', !currentUser || kumaView);
+  $('#gallery-btn').classList.toggle('hidden', !currentUser || kumaView);
   $('#settings-btn').classList.toggle('hidden', !currentUser);
   $('#user-menu-users').classList.toggle('hidden', !isAdmin());
   const btn = $('#user-btn');
@@ -1263,65 +1289,288 @@ function reorderAfterMove(bm, target, after) {
   siblings.forEach((x, i) => x.order = i);
 }
 
-/* ================= 设置抽屉 ================= */
+/* ================= 服务监控（Uptime Kuma） ================= */
+let mainView = 'nav'; // nav = 书签导航；kuma = 服务监控
+const kumaState = { enabled: false, loaded: false, loading: false, error: '', data: null, fetchedAt: 0 };
+let kumaConfig = { enabled: false, url: '', interval: 60, pages: [] };
+const KUMA_BEAT_SLOTS = 20; // 与服务端 beats 上限一致，不足补空槽，历史条数一眼可见
+
+function kumaMonitors() {
+  return (kumaState.data?.pages || []).flatMap(p => (p.groups || []).flatMap(g => g.monitors || []));
+}
+
+/** Kuma 心跳状态码 → 样式类与中文文案 */
+function kumaStatusInfo(status) {
+  switch (status) {
+    case 1: return { cls: 'up', label: '正常' };
+    case 0: return { cls: 'down', label: '宕机' };
+    case 2: return { cls: 'pending', label: '待定' };
+    case 3: return { cls: 'maint', label: '维护中' };
+    default: return { cls: 'unknown', label: '未知' };
+  }
+}
+
+/** 拉取监控数据：未启用静默隐藏页签；失败且无旧数据时显示错误与重试 */
+async function loadKuma(force = false) {
+  if (!currentUser || kumaState.loading) return;
+  const interval = (kumaState.data?.interval || 60) * 1000;
+  const stale = !kumaState.data || Date.now() - kumaState.fetchedAt >= interval;
+  if (!force && kumaState.loaded && !stale) return;
+  kumaState.loading = true;
+  try {
+    const d = await api('/api/kuma' + (force ? '?refresh=1' : ''));
+    kumaState.data = d;
+    kumaState.enabled = true;
+    kumaState.loaded = true;
+    kumaState.error = '';
+    kumaState.fetchedAt = Date.now();
+  } catch (e) {
+    if (e.status === 400 || e.status === 401) {
+      kumaState.enabled = false;
+      kumaState.loaded = false;
+      kumaState.error = '';
+      if (mainView === 'kuma') setMainView('nav');
+    } else {
+      kumaState.enabled = true;
+      kumaState.error = e.message;
+    }
+  } finally {
+    kumaState.loading = false;
+    renderHeader();
+    if (mainView === 'kuma') renderKuma();
+  }
+}
+
+function setMainView(v) {
+  if (v !== 'nav' && v !== 'kuma') return;
+  mainView = v;
+  const kuma = v === 'kuma';
+  $('#groups-container').classList.toggle('hidden', kuma);
+  $('#kuma-container').classList.toggle('hidden', !kuma);
+  renderHeader();
+  if (kuma) { renderKuma(); loadKuma(); }
+}
+
+function renderKuma() {
+  const box = $('#kuma-container');
+  if (!currentUser || !kumaState.enabled) { box.innerHTML = ''; return; }
+  if (!kumaState.data) {
+    box.innerHTML = `<div class="guest-empty">
+      <p>${kumaState.error ? '加载失败：' + esc(kumaState.error) : '正在获取监控数据…'}</p>
+      ${kumaState.error ? '<button class="btn" id="kuma-retry">重试</button>' : ''}
+    </div>`;
+    $('#kuma-retry')?.addEventListener('click', () => loadKuma(true));
+    return;
+  }
+  const d = kumaState.data;
+  const pages = Array.isArray(d.pages) ? d.pages : [];
+  const monitors = kumaMonitors();
+  const up = monitors.filter(m => m.status === 1).length;
+  const down = monitors.filter(m => m.status === 0).length;
+  const other = monitors.length - up - down;
+  const failedPages = pages.filter(p => p.error).length;
+  const updated = new Date(d.updatedAt).toLocaleTimeString('zh-CN', { hour12: false });
+  box.innerHTML = `
+    <div class="kuma-toolbar">
+      <div class="kuma-summary">
+        <span class="kuma-pill up">正常 ${up}</span>
+        <span class="kuma-pill down">宕机 ${down}</span>
+        ${other ? `<span class="kuma-pill other">其他 ${other}</span>` : ''}
+        ${failedPages ? `<span class="kuma-pill other">状态页异常 ${failedPages}</span>` : ''}
+        <span class="kuma-meta">共 ${pages.length} 个状态页 · ${monitors.length} 项 · 更新于 ${esc(updated)}${kumaState.loading ? ' · 刷新中…' : ''}${kumaState.error ? ' · 刷新失败：' + esc(kumaState.error) : ''}</span>
+      </div>
+      <div class="kuma-actions">
+        <button class="icon-btn" id="kuma-refresh" title="立即刷新">${I.refresh}</button>
+      </div>
+    </div>
+    <div id="kuma-page-list"></div>`;
+  const wrap = $('#kuma-page-list');
+  if (!pages.length) {
+    wrap.innerHTML = '<div class="guest-empty"><p>还没有配置状态页，请在 设置 → 服务监控 中添加状态页 Slug</p></div>';
+  } else {
+    pages.forEach(p => wrap.appendChild(kumaPageEl(p)));
+  }
+  $('#kuma-refresh').onclick = () => loadKuma(true);
+}
+
+function kumaPageEl(page) {
+  const section = document.createElement('section');
+  section.className = 'kuma-page';
+  const head = document.createElement('div');
+  head.className = 'kuma-page-head';
+  head.innerHTML = `<h2 class="kuma-title">${esc(page.title || page.slug)}</h2>
+    ${page.statusUrl ? `<a class="kuma-link" href="${esc(page.statusUrl)}" target="_blank" rel="noopener">打开状态页</a>` : ''}`;
+  section.appendChild(head);
+  if (page.error) {
+    const err = document.createElement('div');
+    err.className = 'kuma-incident danger';
+    err.innerHTML = `<b>状态页 ${esc(page.slug)} 加载失败</b><p>${esc(page.error)}</p>`;
+    section.appendChild(err);
+    return section;
+  }
+  (page.incidents || []).forEach(incident => {
+    const node = document.createElement('div');
+    node.className = `kuma-incident ${esc(incident.style || 'danger')}`;
+    node.innerHTML = `<b>${esc(incident.title)}</b>${incident.content ? `<p>${esc(incident.content)}</p>` : ''}`;
+    section.appendChild(node);
+  });
+  const groups = Array.isArray(page.groups) ? page.groups : [];
+  if (!groups.length) {
+    const empty = document.createElement('div');
+    empty.className = 'guest-empty';
+    empty.innerHTML = '<p>该状态页暂无公开分组或监控项</p>';
+    section.appendChild(empty);
+  } else {
+    groups.forEach(g => section.appendChild(kumaGroupEl(g)));
+  }
+  return section;
+}
+
+function kumaGroupEl(g) {
+  const section = document.createElement('section');
+  section.className = 'group-section';
+  const header = document.createElement('div');
+  header.className = 'group-header';
+  header.innerHTML = `<span class="group-name">${esc(g.name)}</span><span class="group-count">${g.monitors.length}</span>`;
+  const body = document.createElement('div');
+  body.className = 'kuma-grid';
+  if (!g.monitors.length) {
+    body.innerHTML = '<div class="bm-body-empty">该分组暂无监控项</div>';
+  } else {
+    g.monitors.forEach(m => body.appendChild(kumaCardEl(m)));
+  }
+  section.appendChild(header);
+  section.appendChild(body);
+  return section;
+}
+
+function kumaCardEl(m) {
+  const st = kumaStatusInfo(m.status);
+  const ping = m.ping == null ? '—' : `${m.ping} ms`;
+  const uptime = m.uptime == null ? '—' : `${m.uptime.toFixed(2)}%`;
+  const el = document.createElement('div');
+  el.className = `bm-card kuma-card st-${st.cls}` + (m.url ? '' : ' nolink');
+  el.innerHTML = `
+    ${letterIconHtml(m.name, m.url || null, false, '', m.icon || '')}
+    <span class="bm-name">${esc(m.name)}</span>
+    <span class="kuma-stats"><span class="kuma-dot"></span><span class="kuma-label">${esc(st.label)}</span><span class="kuma-num">${esc(ping)}</span><span class="kuma-num">${esc(uptime)}</span></span>
+    <span class="kuma-beats">${'<span class="kuma-beat empty"></span>'.repeat(Math.max(0, KUMA_BEAT_SLOTS - m.beats.length))}${m.beats.map(b => {
+      const s = kumaStatusInfo(b.status);
+      return `<span class="kuma-beat ${s.cls}" title="${esc(b.time)}${b.ping == null ? '' : ' · ' + b.ping + ' ms'}"></span>`;
+    }).join('')}</span>
+    ${isAdmin() ? `<button type="button" class="kuma-icon-btn" title="设置图标">${I.edit}</button>` : ''}`;
+  el.title = [m.name, m.url, `状态：${st.label}`, `响应：${ping} · 24h 可用率 ${uptime}`].filter(Boolean).join('\n');
+  if (m.url) el.onclick = () => { if (data.settings.openInNewTab) window.open(m.url, '_blank'); else location.href = m.url; };
+  el.querySelector('.kuma-icon-btn')?.addEventListener('click', ev => {
+    ev.stopPropagation();
+    openMonitorIconModal(m);
+  });
+  return el;
+}
+
+function applyMonitorIcon(monitorId, icon) {
+  let found = false;
+  (kumaState.data?.pages || []).forEach(page => (page.groups || []).forEach(g => (g.monitors || []).forEach(m => {
+    if (String(m.id) === String(monitorId)) { m.icon = icon; found = true; }
+  })));
+  if (found && mainView === 'kuma') renderKuma();
+}
+
+function openMonitorIconModal(m) {
+  if (!isAdmin()) return;
+  const { overlay, close } = openModal(`
+    <h3>监控项图标</h3>
+    <p class="hint-text" style="margin-bottom:12px">${esc(m.name)}</p>
+    <div class="form-row"><label>图片链接（http/https，或从共享图库选择）</label>
+      <input type="text" id="mi-icon" placeholder="https://example.com/logo.png" value="${esc(m.icon || '')}">
+    </div>
+    <div class="icon-pick" style="margin-bottom:4px">
+      <span id="mi-preview" class="icon-pick-preview"></span>
+      <div class="icon-pick-body">
+        <div class="icon-pick-btns">
+          <button class="btn ghost mini" id="mi-upload" type="button">上传图片</button>
+          <button class="btn ghost mini" id="mi-gallery" type="button">从图库选择</button>
+          <button class="btn ghost mini" id="mi-default" type="button">使用默认图标</button>
+        </div>
+        <p class="hint-text">建议使用共享图库或 http(s) 图片链接，确保其他登录用户也能看到。</p>
+      </div>
+    </div>
+    <input type="file" id="mi-file" accept="image/png,image/jpeg,image/webp,image/gif" class="hidden">
+    <div class="form-actions">
+      <button class="btn ghost" data-x="cancel">取消</button>
+      <button class="btn" data-x="ok">保存</button>
+    </div>`);
+  const input = overlay.querySelector('#mi-icon');
+  const preview = overlay.querySelector('#mi-preview');
+  const fileInput = overlay.querySelector('#mi-file');
+  const updatePreview = () => {
+    preview.innerHTML = letterIconHtml(m.name, m.url || null, false, '', input.value.trim());
+  };
+  input.addEventListener('input', debounce(updatePreview, 200));
+  updatePreview();
+  overlay.querySelector('#mi-upload').onclick = () => fileInput.click();
+  fileInput.addEventListener('change', e => {
+    const file = e.target.files[0];
+    e.target.value = '';
+    if (!file) return;
+    if (file.size > 8 * 1024 * 1024) { toast('图片超过 8MB，请压缩后再试'); return; }
+    const reader = new FileReader();
+    reader.onload = async () => {
+      try {
+        const r = await api('/api/upload', {
+          method: 'POST',
+          body: { kind: 'icon', filename: file.name, dataBase64: reader.result, shared: true },
+        });
+        input.value = r.path;
+        updatePreview();
+        toast('图标已上传，保存后生效');
+      } catch (err) { toast('上传失败：' + err.message); }
+    };
+    reader.readAsDataURL(file);
+  });
+  overlay.querySelector('#mi-gallery').onclick = () => openIconPicker(true, path => {
+    input.value = path;
+    updatePreview();
+  }, { onlyShared: true });
+  overlay.querySelector('#mi-default').onclick = () => { input.value = ''; updatePreview(); };
+  overlay.querySelector('[data-x="cancel"]').onclick = close;
+  overlay.querySelector('[data-x="ok"]').onclick = async () => {
+    const icon = input.value.trim();
+    if (icon && !/^(https?:\/\/|\/uploads\/shared\/)/i.test(icon)) {
+      toast('图标需为 http(s) 图片链接或共享图库图片');
+      return;
+    }
+    try {
+      const r = await api('/api/admin/kuma/icons', { method: 'PUT', body: { monitorId: String(m.id), icon } });
+      applyMonitorIcon(m.id, r.icon || '');
+      close();
+      toast(icon ? '监控项图标已保存' : '已恢复默认图标');
+    } catch (e) { toast('保存失败：' + e.message); }
+  };
+}
+
+/* ================= 设置（弹窗） ================= */
+let settingsTab = 'appearance';
 function openSettings(anchor) {
+  const tabs = ['appearance', 'engines', 'data', 'kuma', 'users', 'shared', 'storage', 'account'];
+  settingsTab = tabs.includes(anchor) ? anchor : 'appearance';
   renderDrawer();
   $('#drawer-overlay').classList.remove('hidden');
   $('#settings-drawer').classList.remove('hidden');
-  if (anchor === 'engines') {
-    const sec = $('#sec-engines');
-    expandSection(sec);
-    setTimeout(() => sec?.scrollIntoView({ behavior: 'smooth' }), 60);
-  }
 }
 function closeSettings() {
   $('#drawer-overlay').classList.add('hidden');
   $('#settings-drawer').classList.add('hidden');
 }
 
-/* ---------- 设置分组折叠 ---------- */
-const COLLAPSE_KEY = 'yiya.collapsedSections';
-let collapsedSections = new Set();
-try { collapsedSections = new Set(JSON.parse(localStorage.getItem(COLLAPSE_KEY) || '[]')); } catch { /* 忽略 */ }
-
-function saveCollapsedSections() {
-  try { localStorage.setItem(COLLAPSE_KEY, JSON.stringify([...collapsedSections])); } catch { /* 忽略 */ }
-}
-
-function setupCollapsibleSections() {
-  $$('#settings-drawer .drawer-body > section').forEach(sec => {
-    if (sec.dataset.collapsible) return;
-    const h = [...sec.children].find(el => el.tagName === 'H3');
-    if (!h) return;
-    sec.dataset.collapsible = '1';
-    const key = sec.id || h.textContent.trim();
-    const body = document.createElement('div');
-    body.className = 'section-body';
-    while (h.nextSibling) body.appendChild(h.nextSibling);
-    sec.appendChild(body);
-    h.classList.add('section-toggle');
-    const icon = document.createElement('span');
-    icon.className = 'section-chevron';
-    icon.innerHTML = I.chevron;
-    h.appendChild(icon);
-    const apply = collapse => {
-      body.classList.toggle('hidden', collapse);
-      sec.classList.toggle('collapsed', collapse);
-      if (collapse) collapsedSections.add(key); else collapsedSections.delete(key);
-      saveCollapsedSections();
-    };
-    if (collapsedSections.has(key)) apply(true);
-    h.addEventListener('click', () => apply(!sec.classList.contains('collapsed')));
-  });
-}
-
-function expandSection(sec) {
-  if (!sec?.classList.contains('collapsed')) return;
-  const h = [...sec.children].find(el => el.tagName === 'H3');
-  const key = sec.id || h?.textContent.trim();
-  sec.querySelector('.section-body')?.classList.remove('hidden');
-  sec.classList.remove('collapsed');
-  if (key) { collapsedSections.delete(key); saveCollapsedSections(); }
+function switchSettingsTab(tab) {
+  if (!tab) return;
+  settingsTab = tab;
+  $$('#settings-drawer .settings-nav button').forEach(btn => btn.classList.toggle('active', btn.dataset.tab === tab));
+  $$('#settings-drawer .drawer-body > section').forEach(sec => sec.classList.toggle('hidden', sec.dataset.tab !== tab));
+  const body = $('#settings-drawer .drawer-body');
+  if (body) body.scrollTop = 0;
+  if (tab === 'users' && isAdmin()) refreshAdminUsers();
 }
 
 /* ---------- 图库 ---------- */
@@ -1390,7 +1639,9 @@ function imageUsageCount(scope, imgPath) {
   const doc = scope === 'shared' ? shared?.doc : data;
   if (!doc) return 0;
   let count = (doc.bookmarks || []).filter(b => b.icon === imgPath).length;
-  if (scope !== 'shared') {
+  if (scope === 'shared') {
+    count += kumaMonitors().filter(m => m.icon === imgPath).length;
+  } else {
     if (data.settings.background.type === 'image' && data.settings.background.value === imgPath) count++;
     if (data.settings.avatar === imgPath) count++;
   }
@@ -1424,12 +1675,13 @@ function deleteGalleryImage(imgPath) {
   const scope = activeGalleryScope();
   const used = imageUsageCount(scope, imgPath);
   const body = used
-    ? `该图片正被 <b>${used}</b> 处使用，删除后将回退为自动图标 / 默认背景 / 移除头像。确定删除吗？`
+    ? `该图片正被 <b>${used}</b> 处使用，删除后将回退为自动图标 / 默认背景 / 移除头像，并清除引用它的监控项图标。确定删除吗？`
     : '删除后无法恢复，确定删除该图片吗？';
   confirmModal('删除图片', body, '删除', async () => {
     try {
       await api('/api/images', { method: 'DELETE', body: { path: imgPath } });
       clearImageReferences(scope, imgPath);
+      if (scope === 'shared' && kumaState.enabled) loadKuma(true);
       toast('图片已删除');
       loadGallery(scope);
     } catch (e) {
@@ -1438,17 +1690,18 @@ function deleteGalleryImage(imgPath) {
   });
 }
 
-/** 从已上传图片中选择网址图标（图库选择器） */
-function openIconPicker(presetShared, onPick) {
+/** 从已上传图片中选择图标（图库选择器）；onlyShared 用于监控项图标，只允许共享图片 */
+function openIconPicker(presetShared, onPick, { onlyShared = false } = {}) {
   const admin = isAdmin();
-  let scope = admin && presetShared ? 'shared' : 'private';
+  const lockShared = onlyShared && admin;
+  let scope = (lockShared || (admin && presetShared)) ? 'shared' : 'private';
   const { overlay, close } = openModal(`
     <h3>从图库选择图标</h3>
-    ${admin ? `<div class="seg gallery-scope" style="margin-bottom:10px">
+    ${admin && !lockShared ? `<div class="seg gallery-scope" style="margin-bottom:10px">
       <button type="button" data-scope="private" class="${scope === 'private' ? 'active' : ''}">我的图片</button>
       <button type="button" data-scope="shared" class="${scope === 'shared' ? 'active' : ''}">共享图片</button>
     </div>` : ''}
-    ${presetShared ? '<p class="hint-text" style="margin-bottom:10px">共享网址建议选择「共享图片」，未登录访客才能看到图标。</p>' : ''}
+    ${lockShared ? '<p class="hint-text" style="margin-bottom:10px">监控项图标使用共享图片，所有登录用户可见。</p>' : presetShared ? '<p class="hint-text" style="margin-bottom:10px">共享网址建议选择「共享图片」，未登录访客才能看到图标。</p>' : ''}
     <div id="ip-grid" class="icon-picker-grid"><p class="hint-text">加载中…</p></div>
     <div class="form-actions"><button class="btn ghost" data-x="cancel">取消</button></div>`);
   const grid = overlay.querySelector('#ip-grid');
@@ -1460,7 +1713,7 @@ function openIconPicker(presetShared, onPick) {
       const r = await api('/api/images' + (scope === 'shared' ? '?scope=shared' : ''));
       const images = r.images || [];
       if (!images.length) {
-        grid.innerHTML = '<p class="hint-text">还没有上传图片：可在设置 → 图库上传，或在本弹窗点「上传图片」。</p>';
+        grid.innerHTML = '<p class="hint-text">还没有上传图片：请先上传图片，或返回填写图片链接。</p>';
         return;
       }
       grid.innerHTML = images.map(img => `
@@ -1485,14 +1738,83 @@ function openIconPicker(presetShared, onPick) {
   load();
 }
 
+function openGallery() {
+  if (!currentUser || $('#gallery-modal-root')) return;
+  const { overlay, close } = openModal(`
+    <div id="gallery-modal-root">
+      <h3>图库</h3>
+      <p class="hint-text" style="margin-bottom:10px">管理上传过的图片：点击缩略图查看，可直接用于背景、网址图标或监控项图标。</p>
+      <div class="gallery-toolbar">
+        ${isAdmin() ? `<div class="seg" id="gallery-scope">
+          <button type="button" data-scope="private" class="${galleryScope === 'shared' ? '' : 'active'}">我的图片</button>
+          <button type="button" data-scope="shared" class="${galleryScope === 'shared' ? 'active' : ''}">共享图片</button>
+        </div>` : '<span class="hint-text">我的图片</span>'}
+        <button class="btn ghost mini" id="gallery-upload" type="button">上传图片</button>
+      </div>
+      <input type="file" id="gallery-file" accept="image/png,image/jpeg,image/webp,image/gif" class="hidden">
+      <div id="gallery-hint" class="hint-text"></div>
+      <div id="gallery-grid" class="gallery-grid"><p class="hint-text">加载中…</p></div>
+      <div class="form-actions"><button class="btn ghost" data-x="close">关闭</button></div>
+    </div>`);
+  overlay.querySelector('.modal').classList.add('modal-wide');
+  const root = overlay.querySelector('#gallery-modal-root');
+  const scopeBtns = root.querySelectorAll('#gallery-scope button');
+  scopeBtns.forEach(btn => btn.addEventListener('click', () => {
+    galleryScope = btn.dataset.scope === 'shared' ? 'shared' : 'private';
+    scopeBtns.forEach(b => b.classList.toggle('active', b === btn));
+    loadGallery(galleryScope);
+  }));
+  root.querySelector('#gallery-upload').addEventListener('click', () => root.querySelector('#gallery-file').click());
+  root.querySelector('#gallery-file').addEventListener('change', e => {
+    const file = e.target.files[0];
+    e.target.value = '';
+    if (!file) return;
+    if (file.size > 8 * 1024 * 1024) { toast('图片超过 8MB，请压缩后再试'); return; }
+    const scope = activeGalleryScope();
+    const reader = new FileReader();
+    reader.onload = async () => {
+      try {
+        await api('/api/upload', {
+          method: 'POST',
+          body: { kind: 'icon', filename: file.name, dataBase64: reader.result, shared: scope === 'shared' },
+        });
+        toast('图片已上传');
+        loadGallery(scope);
+      } catch (err) {
+        toast('上传失败：' + err.message);
+      }
+    };
+    reader.readAsDataURL(file);
+  });
+  root.querySelector('[data-x="close"]').onclick = close;
+  loadGallery(activeGalleryScope());
+}
+
 function renderDrawer() {
   const s = data.settings;
   const drawer = $('#settings-drawer');
+  const tabs = [
+    { id: 'appearance', label: '外观与布局' },
+    { id: 'engines', label: '搜索引擎' },
+    { id: 'data', label: '数据' },
+    ...(isAdmin() ? [
+      { id: 'kuma', label: '服务监控' },
+      { id: 'users', label: '用户管理' },
+      { id: 'shared', label: '共享站点' },
+      { id: 'storage', label: '对象存储' },
+    ] : []),
+    { id: 'account', label: '账号' },
+  ];
+  if (!tabs.some(t => t.id === settingsTab)) settingsTab = 'appearance';
   drawer.innerHTML = `
     <div class="drawer-head"><h2>设置</h2><button class="gh-btn always" id="drawer-close">✕</button></div>
+    <div class="settings-body">
+    <nav class="settings-nav">
+      ${tabs.map(t => `<button type="button" data-tab="${t.id}" class="${settingsTab === t.id ? 'active' : ''}">${t.label}</button>`).join('')}
+    </nav>
     <div class="drawer-body">
 
-      <section>
+      <section data-tab="appearance">
         <h3>外观</h3>
         <div class="set-row"><span>主题</span>
           <div class="seg" data-set="theme">
@@ -1510,7 +1832,7 @@ function renderDrawer() {
         </div>
       </section>
 
-      <section>
+      <section data-tab="appearance">
         <h3>背景</h3>
         <div class="set-row"><span>类型</span>
           <div class="seg" data-set="bgtype">
@@ -1526,7 +1848,7 @@ function renderDrawer() {
         <input type="file" id="bg-file" accept="image/png,image/jpeg,image/webp,image/gif" class="hidden">
       </section>
 
-      <section>
+      <section data-tab="appearance">
         <h3>布局</h3>
         <div class="set-row"><span>默认视图</span>
           <div class="seg" data-set="viewMode">
@@ -1550,7 +1872,7 @@ function renderDrawer() {
         <div class="set-row"><span>新标签页打开链接</span><input type="checkbox" id="set-newtab" ${s.openInNewTab ? 'checked' : ''}></div>
       </section>
 
-      <section id="sec-engines">
+      <section id="sec-engines" data-tab="engines">
         <h3>搜索引擎</h3>
         <div id="engine-list"></div>
         <div class="engine-add">
@@ -1561,7 +1883,7 @@ function renderDrawer() {
         </div>
       </section>
 
-      <section>
+      <section data-tab="data">
         <h3>数据</h3>
         <div class="set-row"><span>备份 / 迁移</span>
           <span style="display:flex;gap:8px">
@@ -1573,35 +1895,29 @@ function renderDrawer() {
         <div class="set-row"><span>重置</span><button class="btn danger" id="btn-reset">恢复初始数据</button></div>
       </section>
 
-      <section id="sec-gallery">
-        <h3>图库</h3>
-        <p class="hint-text" style="margin-bottom:10px">管理上传过的图片：点击缩略图查看，可直接用于背景或网址图标。</p>
-        <div class="gallery-toolbar">
-          ${isAdmin() ? `<div class="seg" id="gallery-scope">
-            <button type="button" data-scope="private" class="${galleryScope === 'shared' ? '' : 'active'}">我的图片</button>
-            <button type="button" data-scope="shared" class="${galleryScope === 'shared' ? 'active' : ''}">共享图片</button>
-          </div>` : '<span class="hint-text">我的图片</span>'}
-          <button class="btn ghost mini" id="gallery-upload" type="button">上传图片</button>
-        </div>
-        <input type="file" id="gallery-file" accept="image/png,image/jpeg,image/webp,image/gif" class="hidden">
-        <div id="gallery-hint" class="hint-text"></div>
-        <div id="gallery-grid" class="gallery-grid"><p class="hint-text">加载中…</p></div>
-      </section>
-
       ${isAdmin() ? `
-      <section id="sec-users">
+      <section id="sec-users" data-tab="users">
         <h3>用户管理（管理员）</h3>
         <p class="hint-text" style="margin-bottom:10px">查看全部账号，新建用户、禁用/启用、设置管理员、重置密码或删除账号。</p>
-        <div class="set-row"><span>账号列表</span><button class="btn ghost" id="btn-manage-users">管理用户</button></div>
+        <div id="um-list" class="um-list"><p class="hint-text">加载中…</p></div>
+        <div class="um-add">
+          <h4>新建用户</h4>
+          <div class="um-add-grid">
+            <div class="form-row"><label>用户名</label><input type="text" id="um-new-name" maxlength="20" placeholder="3~20 位字母/数字/下划线"></div>
+            <div class="form-row"><label>初始密码</label><input type="password" id="um-new-pass" placeholder="至少 8 位，含字母和数字"></div>
+            <div class="form-row"><label>角色</label><select id="um-new-role"><option value="user">普通用户</option><option value="admin">管理员</option></select></div>
+          </div>
+          <div style="display:flex;justify-content:flex-end"><button class="btn" id="um-add-btn" type="button">创建用户</button></div>
+        </div>
       </section>
 
-      <section id="sec-shared">
+      <section id="sec-shared" data-tab="shared">
         <h3>共享站点（管理员）</h3>
         <p class="hint-text" style="margin-bottom:10px">共享站点对所有人可见，未登录访客也能浏览；仅管理员可以编辑。</p>
         <div class="set-row"><span>共享分组</span><button class="btn ghost" id="btn-add-shared-group">新建共享分组</button></div>
       </section>
 
-      <section id="sec-storage">
+      <section id="sec-storage" data-tab="storage">
         <h3>对象存储（RustFS）</h3>
         <p class="hint-text" style="margin-bottom:12px">启用后，新上传的图标与背景图片写入 RustFS；访问地址保持不变，私有文件仍由服务端鉴权后代理读取。</p>
         <div class="set-row"><span>启用</span><input type="checkbox" id="rs-enabled"></div>
@@ -1618,9 +1934,31 @@ function renderDrawer() {
           </span>
         </div>
         <p class="hint-text" id="rs-status"></p>
+      </section>
+
+      <section id="sec-kuma" data-tab="kuma">
+        <h3>服务监控（Uptime Kuma）</h3>
+        <p class="hint-text" style="margin-bottom:12px">通过 Kuma 状态页的公开接口读取监控状态与响应时间，无需 Kuma 账号密码，由服务器抓取（HTTPS 证书需被服务器信任）。Kuma 公开 API 不提供状态页列表，请手动添加要展示的状态页 Slug（状态页地址形如 /status/&lt;slug&gt;，可添加多个）；确保要展示的分组为公开并加入监控项。若希望卡片显示站点图标/可点击跳转，需在监控项上开启「在状态页显示 URL」。监控项卡片右上角可为单个监控项设置图标（图片链接或共享图库）。</p>
+        <div class="set-row"><span>启用</span><input type="checkbox" id="kuma-enabled"></div>
+        <div class="set-row"><span>Kuma 地址</span><input type="url" id="kuma-url" placeholder="http://192.168.1.10:3001"></div>
+        <div class="set-row" style="align-items:flex-start">
+          <span>状态页 Slug</span>
+          <div class="grow">
+            <div id="kuma-slug-list" class="kuma-pages"></div>
+            <button class="btn ghost mini" id="kuma-add-page" type="button">添加状态页</button>
+          </div>
+        </div>
+        <div class="set-row"><span>刷新间隔（秒）</span><input type="number" id="kuma-interval" min="10" max="3600" style="width:90px"></div>
+        <div class="set-row" style="justify-content:flex-end">
+          <span style="display:flex;gap:8px">
+            <button class="btn ghost" id="kuma-test" type="button">测试连接</button>
+            <button class="btn" id="kuma-save" type="button">保存</button>
+          </span>
+        </div>
+        <p class="hint-text" id="kuma-status"></p>
       </section>` : ''}
 
-      <section>
+      <section data-tab="account">
         <h3>账号（${esc(currentUser.username)}${currentUser.role === 'admin' ? ' · 管理员' : ''}）</h3>
         <div class="set-row"><span>头像</span>
           <span class="avatar-pick">
@@ -1635,13 +1973,16 @@ function renderDrawer() {
         <div class="set-row"><span>会话</span><button class="btn danger" id="btn-logout">退出登录</button></div>
         <input type="file" id="avatar-file" accept="image/png,image/jpeg,image/webp,image/gif" class="hidden">
       </section>
+      </div>
     </div>`;
 
   $('#drawer-close').onclick = closeSettings;
+  $$('#settings-drawer .settings-nav button').forEach(btn => btn.onclick = () => switchSettingsTab(btn.dataset.tab));
   bindDrawerEvents();
   renderBgConfig();
   renderEngineList();
-  setupCollapsibleSections();
+  fillKumaSlugInputs(kumaConfig.pages);
+  switchSettingsTab(settingsTab);
 }
 
 /* ---------- 对象存储（RustFS） ---------- */
@@ -1701,6 +2042,95 @@ async function testStorageConnection() {
   status.textContent = '正在测试连接…';
   try {
     const r = await api('/api/admin/storage/test', { method: 'POST', body: storageFormValues() });
+    status.textContent = (r.ok ? '成功：' : '失败：') + r.message;
+    status.style.color = r.ok ? 'var(--accent)' : 'var(--danger)';
+  } catch (e) {
+    status.textContent = '测试失败：' + e.message;
+    status.style.color = 'var(--danger)';
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+/* ---------- 服务监控（Uptime Kuma） ---------- */
+function kumaSlugRowEl(slug) {
+  const row = document.createElement('div');
+  row.className = 'kuma-page-row';
+  row.innerHTML = `<input type="text" class="kuma-page-slug" placeholder="如：default" maxlength="60" value="${esc(slug || '')}">
+    <button type="button" class="btn ghost mini kuma-page-remove" title="移除">✕</button>`;
+  row.querySelector('.kuma-page-remove').onclick = () => row.remove();
+  return row;
+}
+
+function fillKumaSlugInputs(pages) {
+  const list = $('#kuma-slug-list');
+  if (!list) return;
+  list.innerHTML = '';
+  const items = Array.isArray(pages) && pages.length ? pages : [''];
+  items.forEach(slug => list.appendChild(kumaSlugRowEl(slug)));
+}
+
+function kumaFormValues() {
+  return {
+    enabled: $('#kuma-enabled').checked,
+    url: $('#kuma-url').value.trim(),
+    pages: $$('#kuma-slug-list .kuma-page-slug').map(input => input.value.trim().toLowerCase()).filter(Boolean),
+    interval: Number($('#kuma-interval').value) || 60,
+  };
+}
+
+async function loadKumaSettings() {
+  if (!$('#sec-kuma')) return;
+  const status = $('#kuma-status');
+  try {
+    const c = await api('/api/admin/kuma');
+    if (!$('#sec-kuma')) return; // 设置弹窗已重新渲染
+    status.style.color = '';
+    kumaConfig = {
+      enabled: !!c.enabled,
+      url: c.url || '',
+      interval: c.interval || 60,
+      pages: Array.isArray(c.pages) ? c.pages : [],
+    };
+    $('#kuma-enabled').checked = kumaConfig.enabled;
+    $('#kuma-url').value = kumaConfig.url;
+    $('#kuma-interval').value = kumaConfig.interval;
+    fillKumaSlugInputs(kumaConfig.pages);
+    status.textContent = kumaConfig.enabled
+      ? `当前已启用：${kumaConfig.pages.length} 个状态页，顶部出现「监控」页签，按设置的间隔自动刷新`
+      : '当前未启用';
+  } catch (e) {
+    if (status) status.textContent = '读取配置失败：' + e.message;
+  }
+}
+
+async function saveKumaSettings() {
+  const btn = $('#kuma-save');
+  btn.disabled = true;
+  try {
+    await api('/api/admin/kuma', { method: 'PUT', body: kumaFormValues() });
+    toast('服务监控配置已保存');
+    kumaState.loaded = false; // 让主界面按新配置重新拉取
+    kumaState.data = null;
+    kumaState.error = '';
+    kumaState.fetchedAt = 0;
+    await loadKuma(true);
+    await loadKumaSettings();
+  } catch (e) {
+    toast('保存失败：' + e.message);
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+async function testKumaConnection() {
+  const btn = $('#kuma-test');
+  const status = $('#kuma-status');
+  btn.disabled = true;
+  status.style.color = '';
+  status.textContent = '正在测试连接…';
+  try {
+    const r = await api('/api/admin/kuma/test', { method: 'POST', body: kumaFormValues() });
     status.textContent = (r.ok ? '成功：' : '失败：') + r.message;
     status.style.color = r.ok ? 'var(--accent)' : 'var(--danger)';
   } catch (e) {
@@ -1802,47 +2232,44 @@ function bindDrawerEvents() {
     s.avatar = '';
     saveData(); renderHeader(); renderDrawer(); toast('头像已移除');
   });
-  $('#btn-manage-users')?.addEventListener('click', () => { closeSettings(); openUserManager(); });
   $('#btn-add-shared-group')?.addEventListener('click', () => groupModal(null, 'shared'));
-
-  // 图库
-  $$('#gallery-scope button').forEach(btn => btn.addEventListener('click', () => {
-    galleryScope = btn.dataset.scope === 'shared' ? 'shared' : 'private';
-    $$('#gallery-scope button').forEach(b => b.classList.toggle('active', b === btn));
-    loadGallery(galleryScope);
-  }));
-  $('#gallery-upload')?.addEventListener('click', () => $('#gallery-file').click());
-  $('#gallery-file')?.addEventListener('change', e => {
-    const file = e.target.files[0];
-    e.target.value = '';
-    if (!file) return;
-    if (file.size > 8 * 1024 * 1024) { toast('图片超过 8MB，请压缩后再试'); return; }
-    const scope = activeGalleryScope();
-    const reader = new FileReader();
-    reader.onload = async () => {
-      try {
-        await api('/api/upload', {
-          method: 'POST',
-          body: { kind: 'icon', filename: file.name, dataBase64: reader.result, shared: scope === 'shared' },
-        });
-        toast('图片已上传');
-        loadGallery(scope);
-      } catch (err) {
-        toast('上传失败：' + err.message);
-      }
-    };
-    reader.readAsDataURL(file);
+  $('#um-add-btn')?.addEventListener('click', async () => {
+    const nameEl = $('#um-new-name');
+    const passEl = $('#um-new-pass');
+    const roleEl = $('#um-new-role');
+    if (!nameEl || !passEl || !roleEl) return;
+    const username = nameEl.value.trim();
+    const password = passEl.value;
+    const role = roleEl.value;
+    try {
+      await api('/api/admin/users', { method: 'POST', body: { username, password, role } });
+      nameEl.value = '';
+      passEl.value = '';
+      roleEl.value = 'user';
+      toast(`已创建用户「${username}」`);
+      refreshAdminUsers();
+    } catch (e) { toast(e.message); }
   });
-  if ($('#sec-gallery')) loadGallery(activeGalleryScope());
 
   $('#rs-save')?.addEventListener('click', saveStorageSettings);
   $('#rs-test')?.addEventListener('click', testStorageConnection);
   if (isAdmin()) loadStorageSettings();
+  $('#kuma-add-page')?.addEventListener('click', () => {
+    const list = $('#kuma-slug-list');
+    if (!list) return;
+    const row = kumaSlugRowEl('');
+    list.appendChild(row);
+    row.querySelector('input')?.focus();
+  });
+  $('#kuma-save')?.addEventListener('click', saveKumaSettings);
+  $('#kuma-test')?.addEventListener('click', testKumaConnection);
+  if (isAdmin()) loadKumaSettings();
 }
 
 function renderBgConfig() {
   const s = data.settings;
   const box = $('#bg-config');
+  if (!box) return; // 设置弹窗未打开时无需更新
   const t = s.background.type;
   if (t === 'gradient' || t === 'default') {
     box.innerHTML = `<div class="set-row"><span>渐变选择</span><div class="grad-swatches">${GRADIENT_PRESETS.map((g, i) => `<div class="sw ${s.background.gradient === i ? 'active' : ''}" data-i="${i}" style="background:${g}"></div>`).join('')}</div></div>`;
@@ -1965,121 +2392,93 @@ function changePwdModal() {
   };
 }
 
-/* ================= 用户管理（管理员） ================= */
-async function openUserManager() {
-  if (!isAdmin()) { toast('仅管理员可管理用户'); return; }
-  const { overlay, close } = openModal(`
-    <h3>用户管理</h3>
-    <div id="um-list" class="um-list"><p class="hint-text">加载中…</p></div>
-    <div class="um-add">
-      <h4>新建用户</h4>
-      <div class="um-add-grid">
-        <div class="form-row"><label>用户名</label><input type="text" id="um-new-name" maxlength="20" placeholder="3~20 位字母/数字/下划线"></div>
-        <div class="form-row"><label>初始密码</label><input type="password" id="um-new-pass" placeholder="至少 8 位，含字母和数字"></div>
-        <div class="form-row"><label>角色</label><select id="um-new-role"><option value="user">普通用户</option><option value="admin">管理员</option></select></div>
-      </div>
-      <div class="form-actions"><button class="btn" id="um-add-btn">创建用户</button></div>
+/* ================= 用户管理（管理员，内嵌在设置弹窗） ================= */
+let adminUsers = [];
+let adminUsersToken = 0;
+
+function umUserRowHtml(u) {
+  const self = u.id === currentUser.id;
+  return `<div class="um-row" data-id="${u.id}">
+    <div class="um-main">
+      <span class="um-name">${esc(u.username)}${self ? '<span class="um-self">当前账号</span>' : ''}</span>
+      <span class="um-meta">${u.role === 'admin' ? '管理员' : '普通用户'} · ${u.disabled ? '已禁用' : '正常'} · ${new Date(u.createdAt).toLocaleDateString()}</span>
     </div>
-    <div class="form-actions"><button class="btn ghost" data-x="close">关闭</button></div>`);
-  overlay.querySelector('.modal').classList.add('modal-wide');
-  overlay.querySelector('[data-x="close"]').onclick = close;
+    <div class="um-actions">
+      ${self ? '' : `
+        <button class="btn ghost mini" data-act="password">重置密码</button>
+        <button class="btn ghost mini" data-act="toggle">${u.disabled ? '启用' : '禁用'}</button>
+        <button class="btn ghost mini" data-act="role">${u.role === 'admin' ? '设为普通' : '设为管理员'}</button>
+        <button class="btn danger mini" data-act="delete">删除</button>`}
+    </div>
+  </div>`;
+}
 
-  const listEl = overlay.querySelector('#um-list');
-  let users = [];
+function bindUmRowActions(listEl) {
+  listEl.querySelectorAll('.um-row').forEach(rowEl => {
+    const u = adminUsers.find(x => x.id === rowEl.dataset.id);
+    if (!u) return;
+    const on = (act, fn) => rowEl.querySelector(`[data-act="${act}"]`)?.addEventListener('click', fn);
 
-  const userRowHtml = u => {
-    const self = u.id === currentUser.id;
-    return `<div class="um-row" data-id="${u.id}">
-      <div class="um-main">
-        <span class="um-name">${esc(u.username)}${self ? '<span class="um-self">当前账号</span>' : ''}</span>
-        <span class="um-meta">${u.role === 'admin' ? '管理员' : '普通用户'} · ${u.disabled ? '已禁用' : '正常'} · ${new Date(u.createdAt).toLocaleDateString()}</span>
-      </div>
-      <div class="um-actions">
-        ${self ? '' : `
-          <button class="btn ghost mini" data-act="password">重置密码</button>
-          <button class="btn ghost mini" data-act="toggle">${u.disabled ? '启用' : '禁用'}</button>
-          <button class="btn ghost mini" data-act="role">${u.role === 'admin' ? '设为普通' : '设为管理员'}</button>
-          <button class="btn danger mini" data-act="delete">删除</button>`}
-      </div>
-    </div>`;
-  };
+    on('password', () => resetUserPassword(u));
+    on('toggle', () => confirmModal(
+      u.disabled ? '启用用户' : '禁用用户',
+      u.disabled
+        ? `确定启用「${esc(u.username)}」吗？`
+        : `禁用后「${esc(u.username)}」将立即退出登录，且无法再次登录。确定继续吗？`,
+      u.disabled ? '启用' : '禁用',
+      async () => {
+        try {
+          await api('/api/admin/users/update', { method: 'POST', body: { id: u.id, disabled: !u.disabled } });
+          toast(u.disabled ? '用户已启用' : '用户已禁用');
+          refreshAdminUsers();
+        } catch (e) { toast(e.message); }
+      },
+      !u.disabled,
+    ));
+    on('role', () => confirmModal(
+      '修改角色',
+      `将「${esc(u.username)}」${u.role === 'admin' ? '降为普通用户' : '设为管理员'}？`,
+      '确定',
+      async () => {
+        try {
+          await api('/api/admin/users/update', { method: 'POST', body: { id: u.id, role: u.role === 'admin' ? 'user' : 'admin' } });
+          toast('角色已修改');
+          refreshAdminUsers();
+        } catch (e) { toast(e.message); }
+      },
+      false,
+    ));
+    on('delete', () => confirmModal(
+      '删除用户',
+      `将永久删除「${esc(u.username)}」及其全部收藏、设置和上传文件，<b>不可恢复</b>。确定继续吗？`,
+      '删除用户',
+      async () => {
+        try {
+          await api('/api/admin/users/delete', { method: 'POST', body: { id: u.id } });
+          toast('用户已删除');
+          refreshAdminUsers();
+        } catch (e) { toast(e.message); }
+      },
+    ));
+  });
+}
 
-  const bindRowActions = () => {
-    listEl.querySelectorAll('.um-row').forEach(rowEl => {
-      const u = users.find(x => x.id === rowEl.dataset.id);
-      if (!u) return;
-      const on = (act, fn) => rowEl.querySelector(`[data-act="${act}"]`)?.addEventListener('click', fn);
-
-      on('password', () => resetUserPassword(u));
-      on('toggle', () => confirmModal(
-        u.disabled ? '启用用户' : '禁用用户',
-        u.disabled
-          ? `确定启用「${esc(u.username)}」吗？`
-          : `禁用后「${esc(u.username)}」将立即退出登录，且无法再次登录。确定继续吗？`,
-        u.disabled ? '启用' : '禁用',
-        async () => {
-          try {
-            await api('/api/admin/users/update', { method: 'POST', body: { id: u.id, disabled: !u.disabled } });
-            toast(u.disabled ? '用户已启用' : '用户已禁用');
-            refresh();
-          } catch (e) { toast(e.message); }
-        },
-        !u.disabled,
-      ));
-      on('role', () => confirmModal(
-        '修改角色',
-        `将「${esc(u.username)}」${u.role === 'admin' ? '降为普通用户' : '设为管理员'}？`,
-        '确定',
-        async () => {
-          try {
-            await api('/api/admin/users/update', { method: 'POST', body: { id: u.id, role: u.role === 'admin' ? 'user' : 'admin' } });
-            toast('角色已修改');
-            refresh();
-          } catch (e) { toast(e.message); }
-        },
-        false,
-      ));
-      on('delete', () => confirmModal(
-        '删除用户',
-        `将永久删除「${esc(u.username)}」及其全部收藏、设置和上传文件，<b>不可恢复</b>。确定继续吗？`,
-        '删除用户',
-        async () => {
-          try {
-            await api('/api/admin/users/delete', { method: 'POST', body: { id: u.id } });
-            toast('用户已删除');
-            refresh();
-          } catch (e) { toast(e.message); }
-        },
-      ));
-    });
-  };
-
-  const refresh = async () => {
-    try {
-      const r = await api('/api/admin/users');
-      users = r.users;
-      listEl.innerHTML = users.map(userRowHtml).join('');
-      bindRowActions();
-    } catch (e) {
-      listEl.innerHTML = `<p class="hint-text">加载失败：${esc(e.message)}</p>`;
-    }
-  };
-
-  overlay.querySelector('#um-add-btn').onclick = async () => {
-    const username = overlay.querySelector('#um-new-name').value.trim();
-    const password = overlay.querySelector('#um-new-pass').value;
-    const role = overlay.querySelector('#um-new-role').value;
-    try {
-      await api('/api/admin/users', { method: 'POST', body: { username, password, role } });
-      overlay.querySelector('#um-new-name').value = '';
-      overlay.querySelector('#um-new-pass').value = '';
-      overlay.querySelector('#um-new-role').value = 'user';
-      toast(`已创建用户「${username}」`);
-      refresh();
-    } catch (e) { toast(e.message); }
-  };
-
-  await refresh();
+async function refreshAdminUsers() {
+  const listEl = $('#um-list');
+  if (!listEl || !isAdmin()) return;
+  const token = ++adminUsersToken;
+  try {
+    const r = await api('/api/admin/users');
+    const current = $('#um-list');
+    if (token !== adminUsersToken || !current) return; // 设置弹窗已关闭/重渲染
+    adminUsers = Array.isArray(r.users) ? r.users : [];
+    current.innerHTML = adminUsers.map(umUserRowHtml).join('');
+    bindUmRowActions(current);
+  } catch (e) {
+    const current = $('#um-list');
+    if (token !== adminUsersToken || !current) return;
+    current.innerHTML = `<p class="hint-text">加载失败：${esc(e.message)}</p>`;
+  }
 }
 
 function resetUserPassword(u) {
@@ -2118,10 +2517,11 @@ function helpModal() {
       <li><b>网址</b>：右键卡片可打开指定公网/内网地址、编辑或删除；删除支持 5 秒撤销；内网地址自动标「内网」角标</li>
       <li><b>公网 / 内网</b>：顶部切换打开模式；网址可同时保存公网和内网地址，两者都填时按模式打开，只填一个时始终打开该地址</li>
       <li><b>图标</b>：默认自动抓取网站 favicon；编辑网址时可填写图标 URL、上传图片，或从图库选择已上传的图片，也可随时切回自动图标</li>
-      <li><b>图库</b>：设置 → 图库可查看、上传和删除已上传的图片；添加网址时可从中直接选用图标；管理员可切换管理共享图片，删除被引用的图片时会提示并回退为自动图标 / 默认背景 / 移除头像</li>
+      <li><b>图库</b>：顶部图库按钮可查看、上传和删除已上传的图片；添加网址或设置监控项图标时可直接选用；管理员可切换管理共享图片，删除被引用的图片时会提示并回退为自动图标 / 默认背景 / 移除头像</li>
       <li><b>头像</b>：设置 → 账号可上传 / 更换 / 移除自定义头像，随账号数据多端同步</li>
       <li><b>共享站点</b>：标记「共享」的分组所有人可见（含未登录访客），由管理员统一维护；其余为个人私有收藏，仅自己可见。管理员编辑网址时可在共享与私有分组间移动</li>
-      <li><b>用户管理（管理员）</b>：右上角账号菜单 → 用户管理，可新建用户、禁用/启用、设置管理员、重置密码或删除账号</li>
+      <li><b>服务监控</b>：管理员在 设置 → 服务监控 填写 Uptime Kuma 地址和多个状态页 Slug 后，顶部出现「监控」页签，按状态页和 Kuma 分组展示监控状态、响应时间与 24h 可用率；管理员可在监控卡片右上角为单个监控项设置图标</li>
+      <li><b>用户管理（管理员）</b>：右上角账号菜单 → 用户管理（或 设置 → 用户管理）直接在设置弹窗中查看账号列表，可新建用户、禁用/启用、设置管理员、重置密码或删除账号</li>
       <li><b>多设备</b>：数据保存在服务端，其他设备登录同一账号自动同步</li>
       <li><b>备份</b>：设置 → 数据 → 导出 JSON，建议定期备份</li>
     </ul>
@@ -2151,7 +2551,12 @@ function initHeader() {
     const btn = e.target.closest('button[data-mode]');
     if (btn) setNetMode(btn.dataset.mode);
   });
+  $('#main-view-toggle').addEventListener('click', e => {
+    const btn = e.target.closest('button[data-view]');
+    if (btn) setMainView(btn.dataset.view);
+  });
   $('#add-bookmark-btn').onclick = () => bookmarkModal(null, 'g_default');
+  $('#gallery-btn').onclick = openGallery;
   $('#settings-btn').onclick = () => openSettings();
   $('#drawer-overlay').onclick = closeSettings;
   $('#user-btn').onclick = ev => {
@@ -2166,7 +2571,7 @@ function initHeader() {
     const act = e.target.closest('.dd-item')?.dataset.action;
     if (act === 'logout') logout();
     if (act === 'change-pwd') { closeAllDropdowns(); changePwdModal(); }
-    if (act === 'users') { closeAllDropdowns(); openUserManager(); }
+    if (act === 'users') { closeAllDropdowns(); openSettings('users'); }
   });
   $('#help-btn').onclick = helpModal;
   matchMedia('(prefers-color-scheme: dark)').addEventListener('change', () => { if (data?.settings.theme === 'auto') applyTheme(); });
@@ -2181,6 +2586,10 @@ function initHeader() {
   window.addEventListener('resize', debounce(() => { if (data) renderGroups(); }, 160));
   window.addEventListener('focus', pullLatest);
   window.addEventListener('beforeunload', () => { if (dirty) syncNow(); if (sharedDirty) syncSharedNow(); });
+  // 监控页按配置间隔自动刷新（仅监控页可见且页面在前台时）
+  setInterval(() => {
+    if (mainView === 'kuma' && currentUser && !document.hidden && kumaState.loaded) loadKuma();
+  }, 15000);
 
   // 注册开关：关闭时隐藏注册页签
   try {

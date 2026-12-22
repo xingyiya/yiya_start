@@ -2,6 +2,7 @@ import { readdir, stat, unlink } from 'node:fs/promises';
 import path from 'node:path';
 import { UPLOAD_DIR } from './db.js';
 import { storageReadable, listObjects, deleteObject } from './storage.js';
+import { removeKumaIconReferences } from './kuma.js';
 import { sendJson, readJson } from './util.js';
 
 const IMAGE_EXT = new Set(['png', 'jpg', 'jpeg', 'webp', 'gif']);
@@ -90,6 +91,13 @@ export const imageRoutes = {
       if (e.code !== 'ENOENT') return sendJson(res, 500, { error: '删除本地文件失败' });
     }
     if (!removedRemote && !removedLocal) return sendJson(res, 404, { error: '图片不存在' });
+    if (owner === 'shared') {
+      try {
+        removeKumaIconReferences(`/uploads/shared/${name}`);
+      } catch (e) {
+        console.error('[kuma] 清理监控项图标引用失败:', e.message);
+      }
+    }
     sendJson(res, 200, { ok: true });
   },
 };

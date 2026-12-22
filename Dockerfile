@@ -15,8 +15,8 @@ COPY --chown=node:node server ./server
 COPY --chown=node:node web ./web
 COPY --chown=node:node docker-entrypoint.js ./docker-entrypoint.js
 
-# 数据目录（SQLite、上传文件、favicon 缓存）
-RUN mkdir -p /data
+# 数据目录（SQLite、上传文件、favicon 缓存）由运行时 VOLUME / compose 挂载创建，
+# 不在此处执行 RUN：避免构建阶段为临时容器创建网络，受限 Docker 环境也能构建。
 
 EXPOSE 3000
 VOLUME ["/data"]
